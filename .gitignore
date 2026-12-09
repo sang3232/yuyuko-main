@@ -1,0 +1,56 @@
+# Build & IDE artifacts
+.vs/
+x64/
+Win32/
+Debug/
+Release/
+*.obj
+*.pdb
+*.iobj
+*.ipdb
+*.tlog/
+*.lastbuildstate
+*.log
+*.exp
+*.lib
+*.exe
+*.dll
+*.aps
+*.user
+*.suo
+RCa*
+Projectsfmlclone/tests/build/
+Projectsfmlclone/tests/build_soi/
+Projectsfmlclone/tests/anh_tu_tien/
+
+# External dependencies (place SFML 2.6.2 under deps/SFML-2.6.2 if not using SFMLRoot)
+deps/
+
+# Secrets & local runtime configs (NEVER commit real keys)
+config.json
+secrets.json
+story_config*.json
+.env
+*.key
+
+# Runtime state, history & optional modules
+contract_signed.txt
+user_title.txt
+search_history.txt
+music_history.json
+blacklist.json
+tien_trinh.json
+story_progress.json
+tasks_schedule.json
+yuyuko_tree.json
+yuyuko_hop_thu.jsonl
+yuyuko_hop_thu.vitri
+yuyuko_su_kien.jsonl
+yuyuko_watchlist.txt
+story_memory.db*
+db_backups/
+Yuyuko/nhac/
+Yuyuko_Da_Phan_Loai/
+Yuyuko_Documents/
+*.bak*
+*.truoc_*

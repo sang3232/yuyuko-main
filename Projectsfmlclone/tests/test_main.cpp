@@ -1749,6 +1749,115 @@ TEST(Module, TachSecrets_DocTuSecretsJson_va_KhongGhiLoTrongConfig) {
 	Config::TELEGRAM_CHAT_ID = cuTc;
 }
 
+TEST(DaClone, VirtualScreenBounds_va_TimWorkRectGanNhat) {
+	KIEM(sizeof(VirtualScreenBounds) <= 16);
+
+	GlobalEnvironment env;
+	env.vLeft = 0; env.vTop = 0; env.vRight = 3840; env.vBottom = 1080;
+	RECT rEmpty = TimWorkRectGanNhat(env, 500.0f, 500.0f);
+	BANG((int)rEmpty.right, 3840);
+	BANG((int)rEmpty.bottom, 1080);
+
+	MonitorInfo m1; m1.rect = { 0, 0, 1920, 1080 }; m1.workRect = { 0, 0, 1920, 1040 }; m1.isPrimary = true;
+	MonitorInfo m2; m2.rect = { 1920, 0, 3840, 1080 }; m2.workRect = { 1920, 40, 3840, 1080 }; m2.isPrimary = false;
+	env.monitors = { m1, m2 };
+
+	RECT r2 = TimWorkRectGanNhat(env, 2400.0f, 300.0f);
+	BANG((int)r2.left, 1920);
+	BANG((int)r2.top, 40);
+
+	// Điểm bay ra ngoài mép phải phải chọn màn hình 2 (gần nhất)
+	RECT rOff = TimWorkRectGanNhat(env, 4200.0f, 300.0f);
+	BANG((int)rOff.left, 1920);
+}
+
+TEST(DaClone, SpeechBubble_LazyInitTextCanvas_chi_tao_khi_draw) {
+	sf::Font font;
+	KIEM(font.loadFromFile("C:\\Windows\\Fonts\\segoeui.ttf"));
+	const float cuTiLe = Config::TI_LE_CHU;
+	Config::TI_LE_CHU = 1.0f;
+
+	SpeechBubble sb(font);
+	KIEM(!sb.textCanvasReady);
+	BANG(sb.textCanvas.getSize().x, 0u);
+
+	Config::TI_LE_CHU = 1.4f;
+	sb.ApDungTiLe();
+	KIEM(!sb.textCanvasReady);
+
+	sb.show(u8"Thử nghiệm lazy canvas", 5.0f);
+	KIEM(!sb.textCanvasReady);
+
+	sf::RenderWindow win(sf::VideoMode(400, 400), "TestLazyCanvas", sf::Style::None);
+	ShowWindow(win.getSystemHandle(), SW_HIDE);
+	sb.draw(win);
+	KIEM(sb.textCanvasReady);
+	BANG((int)sb.textCanvas.getSize().x, sb.bubbleWidth);
+
+	Config::TI_LE_CHU = cuTiLe;
+}
+
+TEST(DaClone, Render_BoQuaKhiDungYen_va_DonHookKhiHuy) {
+	sf::Font font;
+	KIEM(font.loadFromFile("C:\\Windows\\Fonts\\segoeui.ttf"));
+	map<ActionState, vector<sf::Texture>> tex;
+	sf::Image im; im.create(64, 64, sf::Color(200, 150, 220, 255));
+	sf::Texture t; t.loadFromImage(im);
+	tex[IDLE].push_back(t);
+	tex[FALLING].push_back(t);
+	tex[SITTING].push_back(t);
+
+	GlobalEnvironment env;
+	env.vLeft = 0; env.vTop = 0; env.vRight = 1920; env.vBottom = 1080;
+	MonitorInfo m; m.rect = { 0, 0, 1920, 1080 }; m.workRect = { 0, 0, 1920, 1040 }; m.isPrimary = true;
+	env.monitors.push_back(m);
+
+	HWND trackedHwnd = NULL;
+	{
+		auto s = std::make_unique<Shimeji>(500.0f, 500.0f, font);
+		trackedHwnd = s->hwnd;
+		ShowWindow(trackedHwnd, SW_HIDE);
+		InstallIMEHook(trackedHwnd);
+		KIEM(g_origWndProcs.count(trackedHwnd) == 1);
+
+		s->SetState(IDLE, &env);
+		s->isCultivating = false;
+		s->canhGioi = 0;
+
+		int wx = 0, wy = 0;
+		KIEM(s->PrepareWindowMove(env, wx, wy));
+		s->lastWinX = wx; s->lastWinY = wy;
+		KIEM(s->Render(tex, env, font, 1, true));
+		KIEM(!s->needsRedraw);
+
+		// Đứng yên, không đổi vị trí & trạng thái -> bỏ qua cả PrepareWindowMove lẫn Render OpenGL
+		KIEM(!s->PrepareWindowMove(env, wx, wy));
+		KIEM(!s->Render(tex, env, font, 1, true));
+
+		// Đổi hướng nhân vật -> snapshot phát hiện thay đổi và vẽ lại 1 lượt
+		s->scaleX = -1.0f;
+		KIEM(s->Render(tex, env, font, 1, true));
+		KIEM(!s->Render(tex, env, font, 1, true));
+
+		// Mở rồi đóng bong bóng: lượt đầu khi đóng phải vẽ 1 khung dọn sạch nền, lượt sau nghỉ
+		s->bubble->show(u8"Alo", 5.0f);
+		KIEM(s->Render(tex, env, font, 1, true));
+		s->bubble->timer = 0.0f;
+		KIEM(s->Render(tex, env, font, 1, true));
+		KIEM(!s->Render(tex, env, font, 1, true));
+
+		// Clone phụ ở chế độ đông (> 4 clone) đang tu tiên -> LOD hoạt động sạch, reset cờ sau Render
+		s->isCultivating = true;
+		s->canhGioi = 5;
+		s->SetState(SITTING, &env);
+		KIEM(s->Render(tex, env, font, 8, false));
+		KIEM(!g_lodThapRender);
+	}
+	// Sau khi huỷ Shimeji phải gỡ hook & xoá khỏi g_origWndProcs
+	KIEM(trackedHwnd != NULL);
+	KIEM(g_origWndProcs.count(trackedHwnd) == 0);
+}
+
 // ─── Chạy ────────────────────────────────────────────────────
 int main(int argc, char** argv) {
 	// Cùng điều kiện với main() của app: nhiều lỗi chỉ lộ ra dưới locale này.

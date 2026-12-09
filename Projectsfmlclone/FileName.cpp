@@ -501,11 +501,16 @@ static string TamCanhCanhGioi(int cg) {
 static sf::Color PhaMau(sf::Color a, sf::Color b, float t) {
 	return sf::Color((sf::Uint8)(a.r + (b.r - a.r) * t), (sf::Uint8)(a.g + (b.g - a.g) * t), (sf::Uint8)(a.b + (b.b - a.b) * t), (sf::Uint8)(a.a + (b.a - a.a) * t));
 }
+static thread_local bool g_lodThapRender = false;
 // Quầng sáng mềm: tâm đậm, tan tới alpha 0 ở mép. Một lần vẽ, rẻ hơn nhiều đĩa chồng nhau.
 static void VeQuangMem(sf::RenderTarget& dich, sf::Vector2f tam, float r, sf::Color mau, const sf::RenderStates& st) {
 	if (r <= 0.5f || mau.a == 0) return;
-	const int SO_DOAN = 48;
-	sf::VertexArray v(sf::TriangleFan, SO_DOAN + 2);
+	const int SO_DOAN = g_lodThapRender ? 22 : 48;
+	static thread_local sf::VertexArray v(sf::TriangleFan);
+	if (v.getVertexCount() != (size_t)(SO_DOAN + 2)) {
+		v.setPrimitiveType(sf::TriangleFan);
+		v.resize(SO_DOAN + 2);
+	}
 	sf::Color mep(mau.r, mau.g, mau.b, 0);
 	v[0] = sf::Vertex(tam, mau);
 	for (int i = 0; i <= SO_DOAN; i++) {
@@ -517,10 +522,14 @@ static void VeQuangMem(sf::RenderTarget& dich, sf::Vector2f tam, float r, sf::Co
 // Vành sáng mềm: đậm ở bán kính r, tan dần cả vào trong lẫn ra ngoài trong khoảng day.
 static void VeVanhMem(sf::RenderTarget& dich, sf::Vector2f tam, float r, float day, sf::Color mau, const sf::RenderStates& st) {
 	if (r <= 0.5f || mau.a == 0) return;
-	const int SO_DOAN = 64;
+	const int SO_DOAN = g_lodThapRender ? 24 : 64;
 	sf::Color tan(mau.r, mau.g, mau.b, 0);
 	float rTrong = std::max(0.0f, r - day), rNgoai = r + day;
-	sf::VertexArray v(sf::TriangleStrip, (SO_DOAN + 1) * 2);
+	static thread_local sf::VertexArray v(sf::TriangleStrip);
+	if (v.getVertexCount() != (size_t)((SO_DOAN + 1) * 2)) {
+		v.setPrimitiveType(sf::TriangleStrip);
+		v.resize((SO_DOAN + 1) * 2);
+	}
 	for (int lop = 0; lop < 2; lop++) {
 		float rA = (lop == 0) ? rTrong : rNgoai;
 		sf::Color cA = tan;
@@ -2584,6 +2593,27 @@ void UpdateEnvironment(GlobalEnvironment& env, const vector<HWND>& ignoreHwnds) 
 		env.focus.rect = GetVisualRect(fg);
 		env.focus.canTapTrung = LaViecCanTapTrung(fg, env.focus.rect, env);
 	}
+}
+static RECT TimWorkRectGanNhat(const GlobalEnvironment& env, float fx, float fy) {
+	if (env.monitors.empty()) {
+		return RECT{ env.vLeft, env.vTop, env.vRight, env.vBottom };
+	}
+	for (const auto& m : env.monitors) {
+		if (fx >= (float)m.rect.left && fx <= (float)m.rect.right
+			&& fy >= (float)m.rect.top && fy <= (float)m.rect.bottom) {
+			return m.workRect;
+		}
+	}
+	size_t bestIdx = 0;
+	float bestDistSq = -1.0f;
+	for (size_t i = 0; i < env.monitors.size(); i++) {
+		float cx = 0.5f * (float)(env.monitors[i].rect.left + env.monitors[i].rect.right);
+		float cy = 0.5f * (float)(env.monitors[i].rect.top + env.monitors[i].rect.bottom);
+		float dx = fx - cx, dy = fy - cy;
+		float d2 = dx * dx + dy * dy;
+		if (bestDistSq < 0.0f || d2 < bestDistSq) { bestDistSq = d2; bestIdx = i; }
+	}
+	return env.monitors[bestIdx].workRect;
 }
 // =====================================================================
 // BỘ MÃ HÓA BASE64 (DÙNG ĐỂ GỬI ẢNH QUA API)
@@ -4713,6 +4743,7 @@ public:
 	sf::String sfInputText = ""; sf::String currentWrappedInput = "";
 	sf::Text inputTextObj; sf::Text placeholderText; sf::RectangleShape separatorLine; RoundedRectangleShape scrollbar; // Rounded scrollbar
 	sf::RenderTexture textCanvas;
+	bool textCanvasReady = false;
 	sf::Texture chatTexture;
 	sf::Sprite chatSprite;
 	sf::Texture compactTexture;
@@ -4772,7 +4803,7 @@ public:
 		tiLeDaAp = tl;
 		bubbleWidth = (int)(200 * tl + 0.5f);
 		maxBubbleHeight = (int)(400 * tl + 0.5f);
-		textCanvas.create(bubbleWidth, maxBubbleHeight);
+		textCanvasReady = false;
 		text.setCharacterSize(CoChu(18));
 		closeText.setCharacterSize(CoChu(12));
 		minText.setCharacterSize(CoChu(12));
@@ -4782,7 +4813,6 @@ public:
 	}
 
 	SpeechBubble(const sf::Font& font) {
-		textCanvas.create(bubbleWidth, maxBubbleHeight);
 		text.setFont(font); text.setCharacterSize(18); text.setFillColor(sf::Color(70, 40, 60));
 		
 		shadowBg.setFillColor(sf::Color(0, 0, 0, 30)); shadowBg.setRadius(16.0f);
@@ -5357,6 +5387,10 @@ public:
 		// ====================================================================
 		// 1. CHỈ ĐƯA CHỮ CỦA YUYUKO VÀO CANVAS ĐỂ CẮT BỎ PHẦN THỪA
 		// ====================================================================
+		if (!textCanvasReady || textCanvas.getSize().x != (unsigned)bubbleWidth || textCanvas.getSize().y != (unsigned)maxBubbleHeight) {
+			textCanvas.create(bubbleWidth, maxBubbleHeight);
+			textCanvasReady = true;
+		}
 		textCanvas.clear(sf::Color(1, 1, 1, 0));
 		chatSprite.setPosition(20.0f, 20.0f - scrollY);
 		textCanvas.draw(chatSprite);
@@ -6634,6 +6668,24 @@ void DownloadAndPlayHidden(string songQuery) {
 	}
 }
 static void GanIconChoCuaSo(HWND hwnd);
+struct VirtualScreenBounds {
+	int vLeft = 0, vTop = 0, vRight = 800, vBottom = 600;
+};
+
+static const sf::Image& GetCachedAppIcon() {
+	static sf::Image icon;
+	static bool loaded = false;
+	if (!loaded) {
+		loaded = true;
+		const std::string p = GetExePath() + "\\yuyuko_icon.jpg";
+		std::error_code ec;
+		if (fs::exists(fs::u8path(p), ec)) {
+			icon.loadFromFile(p);
+		}
+	}
+	return icon;
+}
+
 class Shimeji {
 public:
 	std::unique_ptr<sf::RenderWindow> window; HWND hwnd;
@@ -6704,13 +6756,20 @@ public:
 	ClimbSubState climbState; float climbRestDuration; int climbSequenceStep, climbCyclesTarget, climbCyclesCurrent; float climbTargetY;
 	float flyStartY, flyStartX, topmostTimer;
 	sf::Sprite sprite; int lastWinX, lastWinY, lastRenderedFrameIndex, currentWinWidth, currentWinHeight;
-	GlobalEnvironment lastEnv;
+	VirtualScreenBounds lastBounds;
+	KetQuaBoCucUI lastLayout;
+	bool hasCachedLayout = false;
+	ActionState lastRenderedState = FALLING;
+	float lastRenderedScaleX = 1.0f, lastRenderedRotation = 0.0f, lastRenderedSize = 1.0f;
+	int lastRenderedCanhGioi = 0;
+	bool lastRenderedCultivating = false, lastRenderedBreakingThrough = false, lastRenderedNguKiem = false;
+	bool lastRenderedActiveUI = false, lastRenderedCoCanhTuTien = false;
 
 	Shimeji(float startX, float startY, const sf::Font& font) : footX(startX), footY(startY), velX(0), velY(0), state(FALLING), currentFrame(0), rotation(0), targetRotation(0), scaleX(1.0f), isDragging(false), hasSpawned(false), aiTimer(0.0f), timeToChange(150.0f), aiMovingRight(GetRandomInt(0, 1) == 0), sittingDurationCounter(0.0f), timeToStandUp(300.0f), isSittingAction(false), sittingDirection(1), dangleState(DS_START), nextBlinkTime(1.0f), kickLoopsTarget(0), kickCurrentLoop(0), kickFrameStep(0), climbWallIsLeft(true), climbWallX(0), climbMinY(0), climbMaxY(0), climbDirY(-1), climbedWindow(NULL), climbState(CS_START), climbRestDuration(0), climbSequenceStep(0), climbCyclesTarget(1), climbCyclesCurrent(0), climbTargetY(0), flyStartY(0), flyStartX(0), needsPopLanding(false), needsRedraw(true), lastWinX(INT_MIN), lastWinY(INT_MIN), topmostTimer(0.f), lastRenderedFrameIndex(-1), prevShowFrame(false), currentWinWidth(Config::NORM_W), currentWinHeight(Config::NORM_H) {
-		lastEnv.vLeft = (int)GetSystemMetrics(SM_XVIRTUALSCREEN);
-		lastEnv.vTop = (int)GetSystemMetrics(SM_YVIRTUALSCREEN);
-		lastEnv.vRight = lastEnv.vLeft + std::max(800, (int)GetSystemMetrics(SM_CXVIRTUALSCREEN));
-		lastEnv.vBottom = lastEnv.vTop + std::max(600, (int)GetSystemMetrics(SM_CYVIRTUALSCREEN));
+		lastBounds.vLeft = (int)GetSystemMetrics(SM_XVIRTUALSCREEN);
+		lastBounds.vTop = (int)GetSystemMetrics(SM_YVIRTUALSCREEN);
+		lastBounds.vRight = lastBounds.vLeft + std::max(800, (int)GetSystemMetrics(SM_CXVIRTUALSCREEN));
+		lastBounds.vBottom = lastBounds.vTop + std::max(600, (int)GetSystemMetrics(SM_CYVIRTUALSCREEN));
 
 		window = std::make_unique<sf::RenderWindow>(sf::VideoMode(currentWinWidth, currentWinHeight), "ShimejiWindow", sf::Style::None);
 		window->setVerticalSyncEnabled(false);
@@ -6719,9 +6778,8 @@ public:
 		// GẮN ICON CHO APP (HIỆN DƯỚI THANH TASKBAR VÀ ALT+TAB)
 		// ==========================================================
 		GanIconChoCuaSo(hwnd);
-		sf::Image appIcon;
-		string iconPath = GetExePath() + "\\yuyuko_icon.jpg";
-		if (appIcon.loadFromFile(iconPath)) {
+		const sf::Image& appIcon = GetCachedAppIcon();
+		if (appIcon.getSize().x > 0 && appIcon.getSize().y > 0) {
 			window->setIcon(appIcon.getSize().x, appIcon.getSize().y, appIcon.getPixelsPtr());
 		}
 		// ==========================================================
@@ -6733,11 +6791,21 @@ public:
 		SetLayeredWindowAttributes(hwnd, RGB(1, 1, 1), 0, LWA_COLORKEY);
 		SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
 		sizeMultiplier = Config::BASE_SIZE;
+		lastRenderedSize = sizeMultiplier;
 		bubble = std::make_unique<SpeechBubble>(font);
 		timerBubble = std::make_unique<TimerBubble>(font);
 	}
 
-	~Shimeji() { if (window) { window->close(); } }
+	~Shimeji() {
+		if (hwnd) {
+			auto it = g_origWndProcs.find(hwnd);
+			if (it != g_origWndProcs.end()) {
+				SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)it->second);
+				g_origWndProcs.erase(it);
+			}
+		}
+		if (window) { window->close(); }
+	}
 	void StartThinkingLoop(Shimeji* shimeji, string query, int maxSteps, string formatIns, int outputType) {
 		auto SafeShow = [&](string msg, float dur) {
 			shimeji->pendingLiveUpdate = msg;
@@ -6914,6 +6982,11 @@ public:
 	}
 
 	ThamSoBoCucUI TaoThamSoBoCuc(const GlobalEnvironment& env) const {
+		VirtualScreenBounds b{ env.vLeft, env.vTop, env.vRight, env.vBottom };
+		return TaoThamSoBoCuc(b);
+	}
+
+	ThamSoBoCucUI TaoThamSoBoCuc(const VirtualScreenBounds& bounds) const {
 		ThamSoBoCucUI p;
 		p.footX = footX;
 		p.footY = footY;
@@ -6950,10 +7023,10 @@ public:
 		if (doNguKiem > 0.0f || nguKiem) maxLift += 50.0f * sizeMultiplier;
 		p.nominalLiftPx = maxLift;
 
-		p.manTrai = (float)env.vLeft;
-		p.manTren = (float)env.vTop;
-		p.manPhai = (float)std::max(env.vLeft + 320, env.vRight);
-		p.manDuoi = (float)std::max(env.vTop + 240, env.vBottom);
+		p.manTrai = (float)bounds.vLeft;
+		p.manTren = (float)bounds.vTop;
+		p.manPhai = (float)std::max(bounds.vLeft + 320, bounds.vRight);
+		p.manDuoi = (float)std::max(bounds.vTop + 240, bounds.vBottom);
 
 		p.coChat = (bubble && bubble->timer > 0.0f);
 		if (p.coChat) {
@@ -6973,16 +7046,37 @@ public:
 		return p;
 	}
 
-	void UpdateLayout(const GlobalEnvironment* pEnv = nullptr) {
-		if (pEnv) lastEnv = *pEnv;
-		const KetQuaBoCucUI kq = TinhBoCucBongBong(TaoThamSoBoCuc(lastEnv));
+	KetQuaBoCucUI UpdateLayout(const GlobalEnvironment* pEnv = nullptr) {
+		if (pEnv) lastBounds = { pEnv->vLeft, pEnv->vTop, pEnv->vRight, pEnv->vBottom };
+		const KetQuaBoCucUI kq = TinhBoCucBongBong(TaoThamSoBoCuc(lastBounds));
 		ResizeWindow(kq.winW, kq.winH);
+		return kq;
+	}
+
+	bool PrepareWindowMove(const GlobalEnvironment& env, int& outWinX, int& outWinY) {
+		if (Config::SHOW_WINDOW_FRAME != prevShowFrame) {
+			needsRedraw = true;
+			prevShowFrame = Config::SHOW_WINDOW_FRAME;
+		}
+		lastLayout = UpdateLayout(&env);
+		hasCachedLayout = true;
+
+		outWinX = (int)round(footX) - (currentWinWidth / 2);
+		if (isBreakingThrough) {
+			outWinY = (int)round(footY) - (currentWinHeight / 2);
+		}
+		else {
+			outWinY = (int)round(footY) - currentWinHeight;
+			if (state == SITTING_DANGLE) outWinY += Config::DANGLE_OFFSET_Y;
+		}
+		return (outWinX != lastWinX || outWinY != lastWinY);
 	}
 
 	void SetState(ActionState newState, const GlobalEnvironment* env = nullptr) {
-		if (env) lastEnv = *env;
+		if (env) lastBounds = { env->vLeft, env->vTop, env->vRight, env->vBottom };
 		state = newState; nguKiem = false; currentFrame = 0; sittingDurationCounter = 0.0f; aiTimer = 0.0f; animClock.restart(); isSittingAction = false; sittingDirection = 1; dangleState = DS_START; dangleTimerClock.restart(); nextBlinkTime = 1.0f + (float)(GetRandomInt(0, 150)) / 100.0f; kickFrameStep = 0;
-		UpdateLayout(&lastEnv);
+		needsRedraw = true;
+		UpdateLayout();
 		switch (newState) {
 		case SITTING: isSittingAction = true; timeToStandUp = (Config::SIT_DUR_MIN + (float)(GetRandomInt(0, 100)) / 100.0f * (Config::SIT_DUR_MAX - Config::SIT_DUR_MIN)) * 60.0f; velX = 0; velY = 0; break;
 		case SITTING_DANGLE: timeToStandUp = (Config::SIT_DUR_MIN + (float)(GetRandomInt(0, 100)) / 100.0f * (Config::SIT_DUR_MAX - Config::SIT_DUR_MIN)) * 60.0f; velX = 0; velY = 0; break;
@@ -7331,7 +7425,10 @@ public:
 
 				if (ev.mouseButton.button == sf::Mouse::Left && clickOnShimeji) {
 					if (isTyping) needsRedraw = true;
-					else { isDragging = true; SetState(DRAGGED); GetCursorPos(&lastCursorPos); }
+					else {
+						if (!isDragging) SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+						isDragging = true; SetState(DRAGGED); GetCursorPos(&lastCursorPos);
+					}
 				}
 				else if (ev.mouseButton.button == sf::Mouse::Right && clickOnShimeji) {
 					POINT p; GetCursorPos(&p);
@@ -7740,10 +7837,14 @@ public:
 	}
 	// SỬA DÒNG NÀY: Thêm int& globalCmd vào cuối cùng
 	void UpdatePhysics(const GlobalEnvironment& env, float dt_factor, std::unique_ptr<Shimeji>& babyOut, const sf::Font& font, int& globalCmd) {
-		lastEnv = env;
-		HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST); MONITORINFO mi; mi.cbSize = sizeof(MONITORINFO); GetMonitorInfoA(hMon, &mi);
-		float sMinX = (float)mi.rcWork.left; float sMaxX = (float)mi.rcWork.right; float sMinY = (float)mi.rcWork.top; float sMaxY = (float)mi.rcWork.bottom;
-		topmostTimer += dt_factor; if (isDragging || topmostTimer > 30.0f) { SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); topmostTimer = 0.f; }
+		lastBounds = { env.vLeft, env.vTop, env.vRight, env.vBottom };
+		RECT workRect = TimWorkRectGanNhat(env, footX, footY);
+		float sMinX = (float)workRect.left; float sMaxX = (float)workRect.right; float sMinY = (float)workRect.top; float sMaxY = (float)workRect.bottom;
+		topmostTimer += dt_factor;
+		if (topmostTimer > 240.0f) {
+			SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+			topmostTimer = 0.f;
+		}
 		if (bubble->hasNewQuestion) {
 #if YUYUKO_ENABLE_COMIC_REVIEW
 					// ─── [MỚI] Trạm 0: Xử lý nhập tay tên nhân vật ───
@@ -9127,11 +9228,18 @@ public:
 		st.shader = manChe;
 		window->draw(sf::Sprite(texManChe), st);
 	}
-	void Render(const map<ActionState, vector<sf::Texture>>& textures, const GlobalEnvironment& env, const sf::Font& font) {
+	bool Render(const map<ActionState, vector<sf::Texture>>& textures, const GlobalEnvironment& env, const sf::Font& font,
+		int totalClones = 1, bool isPrimaryClone = true) {
 		// 1. CẬP NHẬT CẤU TRÚC KHUNG HÌNH
-		lastEnv = env;
+		(void)font;
+		lastBounds = { env.vLeft, env.vTop, env.vRight, env.vBottom };
 		if (Config::SHOW_WINDOW_FRAME != prevShowFrame) { needsRedraw = true; prevShowFrame = Config::SHOW_WINDOW_FRAME; }
-		UpdateLayout(&env);
+
+		const bool duocGoiTrucTiep = !hasCachedLayout;
+		if (duocGoiTrucTiep) {
+			lastLayout = UpdateLayout(&env);
+			hasCachedLayout = true;
+		}
 
 		// 2. TÍNH TOÁN VỊ TRÍ CỬA SỔ VÀ ĐIỂM NEO SHIMEJI
 		int winX = (int)round(footX) - (currentWinWidth / 2);
@@ -9162,10 +9270,32 @@ public:
 			if (doNguKiem > 0.0f) shimejiPosInWindow.y -= (46.0f + sin(magicAuraAngle) * 3.0f) * doNguKiem * sizeMultiplier;
 		}
 
-		if (winX != lastWinX || winY != lastWinY) {
+		if (duocGoiTrucTiep && (winX != lastWinX || winY != lastWinY)) {
 			SetWindowPos(hwnd, NULL, winX, winY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 			lastWinX = winX; lastWinY = winY;
 		}
+
+		bool hasActiveUI = (bubble->timer > 0.0f) || (!timerBubble->timers.empty() && !timerBubble->isMediaHidden);
+		bool coCanhTuTien = ((state == SITTING || state == SITTING_CASTING || isBreakingThrough) && isCultivating) || state == MERGE_LEADER || canhGioi > 0 || isBreakingThrough || CoThanThongDangHien();
+
+		if (state != lastRenderedState || scaleX != lastRenderedScaleX || rotation != lastRenderedRotation
+			|| sizeMultiplier != lastRenderedSize || canhGioi != lastRenderedCanhGioi
+			|| isCultivating != lastRenderedCultivating || isBreakingThrough != lastRenderedBreakingThrough
+			|| nguKiem != lastRenderedNguKiem || hasActiveUI != lastRenderedActiveUI
+			|| coCanhTuTien != lastRenderedCoCanhTuTien) {
+			needsRedraw = true;
+		}
+		if (state == FETCHING || isRecordingVoice) {
+			needsRedraw = true;
+		}
+
+		if (!needsRedraw && !hasActiveUI && !coCanhTuTien && state != FETCHING) {
+			hasCachedLayout = false;
+			return false;
+		}
+
+		const bool lodThap = (totalClones > 4 && !isPrimaryClone);
+		g_lodThapRender = lodThap;
 
 		window->setActive(true);
 		window->clear(sf::Color(1, 1, 1, 0));
@@ -9174,7 +9304,6 @@ public:
 		sf::RenderStates addStates;
 
 		addStates.blendMode = sf::BlendAdd; // Bật chế độ Glow phát sáng
-		bool coCanhTuTien = ((state == SITTING || state == SITTING_CASTING || isBreakingThrough) && isCultivating) || state == MERGE_LEADER || canhGioi > 0 || isBreakingThrough || CoThanThongDangHien();
 		// =========================================================================
 		// [TẠO HÓA THANH LIÊN & THẦN ĐIỆN QUANG] - TU CHÂN GIỚI ĐỈNH PHONG
 		// =========================================================================
@@ -9186,7 +9315,7 @@ public:
 			const bool senCao = LaCanhCao(cgThac) && !isBreakingThrough;
 			const float kSen = senCao ? DoKiep::Ss(0.0f, 1.0f, moSenCao) : 1.0f;
 			const sf::Color mauSen = senCao ? MauSenCanhCao(cgThac) : sf::Color(50, 200, 255);
-			if (!senCao) {
+			if (!senCao && !lodThap) {
 			sf::VertexArray thac(sf::Quads);
 			for (int i = 0; i < 20; i++) {
 				float pRand1 = std::abs(sin(i * 99.99f));
@@ -9231,21 +9360,23 @@ public:
 			VeQuangMem(*window, sf::Vector2f(0.0f, 0.0f), 150.0f * sizeMultiplier * lotusPulse, sf::Color(mauSen.r, mauSen.g, mauSen.b, (sf::Uint8)(130.0f * kSen)), isoState);
 
 			// --- GỢN SÓNG LINH KHÍ DƯỚI ĐÀI SEN ---
-			for (int i = 0; i < 3; i++) {
-				float rippleProg = fmod(magicAuraAngle * 0.3f + (i * 0.33f), 1.0f);
-				float rippleRadius = (30.0f + rippleProg * 120.0f) * sizeMultiplier;
+			if (!lodThap) {
+				for (int i = 0; i < 3; i++) {
+					float rippleProg = fmod(magicAuraAngle * 0.3f + (i * 0.33f), 1.0f);
+					float rippleRadius = (30.0f + rippleProg * 120.0f) * sizeMultiplier;
 
-				sf::CircleShape ripple(rippleRadius, 64);
-				ripple.setOrigin(rippleRadius, rippleRadius);
-				ripple.setFillColor(sf::Color::Transparent);
-				ripple.setOutlineThickness(2.0f);
-				sf::Uint8 rippleAlpha = (sf::Uint8)(150.0f * (1.0f - rippleProg) * kSen);
-				ripple.setOutlineColor(senCao ? sf::Color(mauSen.r, mauSen.g, mauSen.b, rippleAlpha) : sf::Color(100, 200, 255, rippleAlpha));
-				window->draw(ripple, isoState);
+					sf::CircleShape ripple(rippleRadius, 64);
+					ripple.setOrigin(rippleRadius, rippleRadius);
+					ripple.setFillColor(sf::Color::Transparent);
+					ripple.setOutlineThickness(2.0f);
+					sf::Uint8 rippleAlpha = (sf::Uint8)(150.0f * (1.0f - rippleProg) * kSen);
+					ripple.setOutlineColor(senCao ? sf::Color(mauSen.r, mauSen.g, mauSen.b, rippleAlpha) : sf::Color(100, 200, 255, rippleAlpha));
+					window->draw(ripple, isoState);
+				}
 			}
 
 			// --- [Ý TƯỞNG 2] CÁNH SEN KÉP + HÔ HẤP ĐỘNG ---
-			int numLayers = 3;
+			int numLayers = lodThap ? 2 : 3;
 			for (int layer = numLayers - 1; layer >= 0; layer--) {
 				int numPetals = 8 + layer * 4;
 				float layerRadius = (45.0f + layer * 35.0f) * sizeMultiplier * lotusPulse;
@@ -9276,11 +9407,13 @@ public:
 					window->draw(petalOuter, isoState);
 
 					// Lõi cánh sen cũng hô hấp theo
-					sf::CircleShape petalInner = petalOuter;
-					petalInner.setScale(0.25f, 0.8f + flapAnim * 0.6f);
-					petalInner.setFillColor(sf::Color(255, 255, 255, (sf::Uint8)(alpha + 50.0f * kSen)));
-					petalInner.setOutlineThickness(0.0f);
-					window->draw(petalInner, isoState);
+					if (!lodThap) {
+						sf::CircleShape petalInner = petalOuter;
+						petalInner.setScale(0.25f, 0.8f + flapAnim * 0.6f);
+						petalInner.setFillColor(sf::Color(255, 255, 255, (sf::Uint8)(alpha + 50.0f * kSen)));
+						petalInner.setOutlineThickness(0.0f);
+						window->draw(petalInner, isoState);
+					}
 				}
 			}
 
@@ -9889,7 +10022,9 @@ public:
 		if (coCanhTuTien) {
 			if (xeKhong.dangChay) LamMoLopVuaVe(xeKhong.Hut()); // Hào quang khuất dần theo người
 			VeThanThong(textures, shimejiPosInWindow);
-			LocManChe();
+			if (!lodThap || isCultivating || isBreakingThrough || xeKhong.dangChay) {
+				LocManChe();
+			}
 		}
 		// --- PHẦN II: VẼ SHIMEJI ---
 		ActionState renderState = (state == TELEPORT_OUT || state == TELEPORT_IN) ? KhungDichChuyen() : ((nguKiem && state == WALKING) ? IDLE : state); // Đạp kiếm thì đứng yên trên kiếm
@@ -9962,9 +10097,8 @@ public:
 
 
 		// --- PHẦN III: VẼ UI BONG BÓNG CHAT VÀ TIMER ĐỘC LẬP ---
-		bool hasActiveUI = (bubble->timer > 0.0f) || (!timerBubble->timers.empty() && !timerBubble->isMediaHidden);
 		if (hasActiveUI || needsRedraw) {
-			const KetQuaBoCucUI boCuc = TinhBoCucBongBong(TaoThamSoBoCuc(env));
+			const KetQuaBoCucUI& boCuc = lastLayout;
 
 			// 1. CHỈ VẼ BONG BÓNG CHAT KHI ĐANG MỞ
 			if (bubble->timer > 0.0f) {
@@ -10022,8 +10156,20 @@ public:
 		}
 
 		window->display();
-		DwmFlush(); // Lệnh trị chớp đen
+		lastRenderedState = state;
+		lastRenderedScaleX = scaleX;
+		lastRenderedRotation = rotation;
+		lastRenderedSize = sizeMultiplier;
+		lastRenderedCanhGioi = canhGioi;
+		lastRenderedCultivating = isCultivating;
+		lastRenderedBreakingThrough = isBreakingThrough;
+		lastRenderedNguKiem = nguKiem;
+		lastRenderedActiveUI = hasActiveUI;
+		lastRenderedCoCanhTuTien = coCanhTuTien;
+		hasCachedLayout = false;
+		g_lodThapRender = false;
 		needsRedraw = false;
+		return true;
 	} // ĐÓNG HÀM RENDER TẠI ĐÂY
 };
 
@@ -23940,20 +24086,53 @@ int main() {
 				}
 			}
 
-			for (auto& s : population) {
-				//
+			bool anyRendered = false;
+			if (!population.empty()) {
+				for (auto& s : population) {
+					s->bubble->update(dt);
+					s->timerBubble->update(dt, (s->bubble->timer > 0.0f), (float)s->bubble->bubbleWidth);
+					if (s->bubble->timer > 0.0f) s->needsRedraw = true;
+				}
 
+				static std::vector<std::pair<Shimeji*, POINT>> pendingMoves;
+				pendingMoves.clear();
+				for (auto& s : population) {
+					int wx = 0, wy = 0;
+					if (s->PrepareWindowMove(env, wx, wy)) {
+						pendingMoves.push_back({ s.get(), POINT{ wx, wy } });
+					}
+				}
+				if (!pendingMoves.empty()) {
+					HDWP hdwp = BeginDeferWindowPos((int)pendingMoves.size());
+					for (const auto& m : pendingMoves) {
+						if (hdwp) {
+							hdwp = DeferWindowPos(hdwp, m.first->hwnd, NULL, m.second.x, m.second.y, 0, 0,
+								SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+						} else {
+							SetWindowPos(m.first->hwnd, NULL, m.second.x, m.second.y, 0, 0,
+								SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+						}
+						m.first->lastWinX = m.second.x;
+						m.first->lastWinY = m.second.y;
+					}
+					if (hdwp) EndDeferWindowPos(hdwp);
+				}
 
-				// Cập nhật logic thời gian cho bong bóng (Khối cũ ngài giữ nguyên)
-				s->bubble->update(dt);
-				s->timerBubble->update(dt, (s->bubble->timer > 0.0f), (float)s->bubble->bubbleWidth);
+				const int totalClones = (int)population.size();
+				for (size_t i = 0; i < population.size(); i++) {
+					if (population[i]->Render(globalTextures, env, font, totalClones, i == 0)) {
+						anyRendered = true;
+					}
+				}
+				if (anyRendered) {
+					DwmFlush(); // Đồng bộ DWM 1 lần duy nhất cho toàn bộ clone trong frame
+				}
 
-				// CHIÊU THỨ 3: Nếu có bong bóng đang hiện, ép redraw liên tục để text chạy mượt
-				if (s->bubble->timer > 0.0f) s->needsRedraw = true;
-
-				// Gọi hàm vẽ (Bên trong hàm Render này CÓ CHỨA LỆNH DwmFlush() để trị chớp đen)
-				s->Render(globalTextures, env, font);
-				YuyukoSystemMonitor(s->bubble.get(), s->canhGioi, s->isCultivating);
+				static sf::Clock sysMonClock;
+				if (sysMonClock.getElapsedTime().asSeconds() >= 15.0f) {
+					YuyukoSystemMonitor(population[0]->bubble.get(), population[0]->canhGioi, population[0]->isCultivating);
+					sysMonClock.restart();
+				}
 			}
 
 			// [30/09] Hộp thư từ bot Zalo: nhắc lịch / thông báo / thêm task vào lịch
@@ -23985,9 +24164,10 @@ int main() {
 			// =========================================================
 			// 3. ĐỒNG BỘ WINDOWS VÀ TRẢ LẠI TÀI NGUYÊN CPU
 			// =========================================================
-			// Cửa sổ sẽ tự động đồng bộ nhờ lệnh DwmFlush() bên trong hàm Render.
-			// Ngủ 1ms để CPU không bị chiếm dụng 100%.
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			// Khi có clone vừa vẽ lại, DwmFlush() ở trên đã đồng bộ VSync; chỉ ngủ 1ms lúc nhàn rỗi.
+			if (!anyRendered) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
 			// Khúc này trở xuống là lệnh RevokeDragDrop... giữ nguyên như của Chủ nhân
 		}
 

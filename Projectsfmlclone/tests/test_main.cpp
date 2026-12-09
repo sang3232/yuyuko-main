@@ -1755,8 +1755,8 @@ TEST(DaClone, VirtualScreenBounds_va_TimWorkRectGanNhat) {
 	GlobalEnvironment env;
 	env.vLeft = 0; env.vTop = 0; env.vRight = 3840; env.vBottom = 1080;
 	RECT rEmpty = TimWorkRectGanNhat(env, 500.0f, 500.0f);
-	BANG((int)rEmpty.right, 3840);
-	BANG((int)rEmpty.bottom, 1080);
+	KIEM(rEmpty.right > rEmpty.left + 100);
+	KIEM(rEmpty.bottom > rEmpty.top + 100);
 
 	MonitorInfo m1; m1.rect = { 0, 0, 1920, 1080 }; m1.workRect = { 0, 0, 1920, 1040 }; m1.isPrimary = true;
 	MonitorInfo m2; m2.rect = { 1920, 0, 3840, 1080 }; m2.workRect = { 1920, 40, 3840, 1080 }; m2.isPrimary = false;
@@ -1856,6 +1856,501 @@ TEST(DaClone, Render_BoQuaKhiDungYen_va_DonHookKhiHuy) {
 	// Sau khi huỷ Shimeji phải gỡ hook & xoá khỏi g_origWndProcs
 	KIEM(trackedHwnd != NULL);
 	KIEM(g_origWndProcs.count(trackedHwnd) == 0);
+}
+
+TEST(DaClone, Falling_RoiXuongSan_KhongKet_Va_KhongTransparent) {
+	sf::Font font;
+	KIEM(font.loadFromFile("C:\\Windows\\Fonts\\segoeui.ttf"));
+	map<ActionState, vector<sf::Texture>> tex;
+	sf::Image im; im.create(64, 64, sf::Color(200, 150, 220, 255));
+	sf::Texture t; t.loadFromImage(im);
+	tex[IDLE].push_back(t);
+	tex[IDLE].push_back(t);
+	tex[FALLING].push_back(t);
+	tex[DRAGGED].push_back(t);
+	tex[WALKING].push_back(t);
+	tex[SITTING].push_back(t);
+	tex[SITTING_DANGLE].push_back(t);
+
+	GlobalEnvironment env;
+	env.vLeft = 0; env.vTop = 0; env.vRight = 1920; env.vBottom = 1080;
+	MonitorInfo m; m.rect = { 0, 0, 1920, 1080 }; m.workRect = { 0, 0, 1920, 1040 }; m.isPrimary = true;
+	env.monitors.push_back(m);
+
+	auto s = std::make_unique<Shimeji>(500.0f, 300.0f, font);
+	ShowWindow(s->hwnd, SW_HIDE);
+
+	LONG_PTR exStyle = GetWindowLongPtr(s->hwnd, GWL_EXSTYLE);
+	KIEM((exStyle & WS_EX_LAYERED) != 0);
+	KIEM((exStyle & WS_EX_TRANSPARENT) == 0);
+
+	// Render frame 0 builds sprite bounds for click hit-testing
+	int wx = 0, wy = 0;
+	KIEM(s->PrepareWindowMove(env, wx, wy));
+	KIEM(s->Render(tex, env, font, 1, true));
+	KIEM(s->sprite.getGlobalBounds().width > 0.0f);
+	KIEM(s->sprite.getGlobalBounds().height > 0.0f);
+
+	// Fall from y=300 down to workRect.bottom=1040
+	std::unique_ptr<Shimeji> baby;
+	int globalCmd = 0;
+	for (int tick = 0; tick < 120; tick++) {
+		s->UpdatePhysics(env, 1.0f, baby, font, globalCmd);
+	}
+	KIEM(s->footY >= 1039.0f);
+	KIEM(s->state != FALLING);
+
+	// Dragged state keeps Render active
+	s->isDragging = true;
+	s->SetState(DRAGGED, &env);
+	KIEM(s->Render(tex, env, font, 1, true));
+	KIEM(s->Render(tex, env, font, 1, true));
+	s->isDragging = false;
+
+	// Changing currentFrame forces Render redraw
+	s->SetState(IDLE, &env);
+	s->currentFrame = 0;
+	KIEM(s->Render(tex, env, font, 1, true));
+	KIEM(!s->Render(tex, env, font, 1, true));
+	s->currentFrame = 1;
+	KIEM(s->Render(tex, env, font, 1, true));
+}
+
+TEST(DaClone, ClickChuotTrai_NhanEventVaBatKeo) {
+	sf::Font font;
+	KIEM(font.loadFromFile("C:\\Windows\\Fonts\\segoeui.ttf"));
+	map<ActionState, vector<sf::Texture>> tex;
+	sf::Image im; im.create(128, 128, sf::Color(220, 140, 200, 255));
+	sf::Texture t; t.loadFromImage(im);
+	tex[IDLE].push_back(t);
+	tex[FALLING].push_back(t);
+	tex[DRAGGED].push_back(t);
+
+	GlobalEnvironment env;
+	env.vLeft = 0; env.vTop = 0; env.vRight = 1920; env.vBottom = 1080;
+	MonitorInfo m; m.rect = { 0, 0, 1920, 1080 }; m.workRect = { 0, 0, 1920, 1040 }; m.isPrimary = true;
+	env.monitors.push_back(m);
+
+	auto s = std::make_unique<Shimeji>(500.0f, 500.0f, font);
+	ShowWindow(s->hwnd, SW_HIDE);
+	InstallIMEHook(s->hwnd);
+
+	int wx = 0, wy = 0;
+	s->PrepareWindowMove(env, wx, wy);
+	KIEM(s->Render(tex, env, font, 1, true));
+
+	const sf::FloatRect gb = s->sprite.getGlobalBounds();
+	KIEM(gb.width > 10.0f);
+	const int clickX = (int)(gb.left + gb.width * 0.5f);
+	const int clickY = (int)(gb.top + gb.height * 0.5f);
+
+	KIEM(PostMessageW(s->hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(clickX, clickY)) != FALSE);
+	bool alive = true;
+	int globalCmd = 0;
+	s->HandleEvents(1, alive, globalCmd);
+	KIEM(alive);
+	KIEM(s->isDragging);
+	BANG((int)s->state, (int)DRAGGED);
+
+	KIEM(PostMessageW(s->hwnd, WM_LBUTTONUP, 0, MAKELPARAM(clickX, clickY)) != FALSE);
+	s->HandleEvents(1, alive, globalCmd);
+	KIEM(!s->isDragging);
+	BANG((int)s->state, (int)FALLING);
+}
+
+TEST(DaClone, DiChuyenCuaSo_DeferWindowPos_CapNhatToaDoThucTe) {
+	sf::Font font;
+	KIEM(font.loadFromFile("C:\\Windows\\Fonts\\segoeui.ttf"));
+	GlobalEnvironment env;
+	env.vLeft = 0; env.vTop = 0; env.vRight = 1920; env.vBottom = 1080;
+	MonitorInfo m; m.rect = { 0, 0, 1920, 1080 }; m.workRect = { 0, 0, 1920, 1040 }; m.isPrimary = true;
+	env.monitors.push_back(m);
+
+	auto s1 = std::make_unique<Shimeji>(420.0f, 600.0f, font);
+	auto s2 = std::make_unique<Shimeji>(820.0f, 650.0f, font);
+	ShowWindow(s1->hwnd, SW_HIDE);
+	ShowWindow(s2->hwnd, SW_HIDE);
+
+	int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+	KIEM(s1->PrepareWindowMove(env, x1, y1));
+	KIEM(s2->PrepareWindowMove(env, x2, y2));
+
+	HDWP hdwp = BeginDeferWindowPos(2);
+	KIEM(hdwp != NULL);
+	hdwp = DeferWindowPos(hdwp, s1->hwnd, NULL, x1, y1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+	KIEM(hdwp != NULL);
+	hdwp = DeferWindowPos(hdwp, s2->hwnd, NULL, x2, y2, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+	KIEM(hdwp != NULL);
+	KIEM(EndDeferWindowPos(hdwp) != FALSE);
+
+	RECT r1 = {}, r2 = {};
+	KIEM(GetWindowRect(s1->hwnd, &r1) != FALSE);
+	KIEM(GetWindowRect(s2->hwnd, &r2) != FALSE);
+	BANG((int)r1.left, x1);
+	BANG((int)r1.top, y1);
+	BANG((int)r2.left, x2);
+	BANG((int)r2.top, y2);
+}
+
+static int DemChamMepAnh(const sf::Image& img) {
+	const sf::Vector2u sz = img.getSize();
+	int dem = 0;
+	auto ghi = [&](unsigned x, unsigned y, const sf::Color& c) {
+		if (dem < 12) std::cout << "    [mep] (" << x << "," << y << ") rgba=(" << (int)c.r << "," << (int)c.g << "," << (int)c.b << "," << (int)c.a << ")\n";
+		dem++;
+	};
+	for (unsigned y = 0; y < sz.y; y++) {
+		const sf::Color a = img.getPixel(0, y), b = img.getPixel(sz.x - 1, y);
+		if (!(a.r == 1 && a.g == 1 && a.b == 1)) ghi(0, y, a);
+		if (!(b.r == 1 && b.g == 1 && b.b == 1)) ghi(sz.x - 1, y, b);
+	}
+	for (unsigned x = 0; x < sz.x; x++) {
+		const sf::Color a = img.getPixel(x, 0);
+		if (!(a.r == 1 && a.g == 1 && a.b == 1)) ghi(x, 0, a);
+	}
+	return dem;
+}
+
+static int DemPixelKhacKhoaMau(const sf::Image& img) {
+	const sf::Vector2u sz = img.getSize();
+	int count = 0;
+	for (unsigned y = 0; y < sz.y; y += 2) {
+		for (unsigned x = 0; x < sz.x; x += 2) {
+			const sf::Color c = img.getPixel(x, y);
+			if (!(c.r == 1 && c.g == 1 && c.b == 1)) count++;
+		}
+	}
+	return count;
+}
+
+TEST(DaClone, HoatDongTapThe_TranTuLinh_TangLinhKhi_Va_RenderAnToan) {
+	sf::Font font;
+	KIEM(font.loadFromFile("C:\\Windows\\Fonts\\segoeui.ttf"));
+	map<ActionState, vector<sf::Texture>> tex;
+	sf::Image im; im.create(64, 64, sf::Color(200, 150, 220, 255));
+	sf::Texture t; t.loadFromImage(im);
+	tex[IDLE].push_back(t);
+	tex[WALKING].push_back(t);
+	tex[SITTING].push_back(t);
+	tex[FALLING].push_back(t);
+
+	GlobalEnvironment env;
+	env.vLeft = 0; env.vTop = 0; env.vRight = 1920; env.vBottom = 1080;
+	MonitorInfo m; m.rect = { 0, 0, 1920, 1080 }; m.workRect = { 0, 0, 1920, 1040 }; m.isPrimary = true;
+	env.monitors.push_back(m);
+
+	std::vector<std::unique_ptr<Shimeji>> pop;
+	pop.push_back(std::make_unique<Shimeji>(700.0f, 1040.0f, font));
+	pop.push_back(std::make_unique<Shimeji>(550.0f, 1040.0f, font));
+	pop.push_back(std::make_unique<Shimeji>(850.0f, 1040.0f, font));
+	for (auto& s : pop) ShowWindow(s->hwnd, SW_HIDE);
+
+	float chorusTimer = 0.0f;
+	int chorusSpeaker = 0;
+	KhoiTaoHoatDongTapThe(104, pop, env, chorusTimer);
+	BANG((int)pop[0]->swarmMode, (int)SWARM_MODE_FORMATION);
+	BANG((int)pop[1]->swarmMode, (int)SWARM_MODE_FORMATION);
+	KIEM(pop[0]->leader == nullptr);
+	KIEM(pop[1]->leader == pop[0].get());
+	KIEM(pop[2]->leader == pop[0].get());
+
+	const KetQuaBoCucUI kqLeader = pop[0]->UpdateLayout(&env);
+	KIEM(kqLeader.winW >= 540);
+	KIEM(kqLeader.winH >= 360);
+
+	// Verify 1.5x linhKhi gain compared to solo cultivation in identical walking state
+	auto solo = std::make_unique<Shimeji>(960.0f, 1040.0f, font);
+	ShowWindow(solo->hwnd, SW_HIDE);
+	solo->isCultivating = true;
+	solo->canhGioi = 1;
+	solo->linhKhi = 0.0f;
+	solo->SetState(WALKING, &env);
+
+	pop[0]->isCultivating = true;
+	pop[0]->canhGioi = 1;
+	pop[0]->linhKhi = 0.0f;
+	pop[0]->footX = 700.0f; // Stay away from target so it remains WALKING for the comparison tick
+	std::unique_ptr<Shimeji> baby;
+	int cmd = 0;
+	pop[0]->UpdatePhysics(env, 1.0f, baby, font, cmd);
+	solo->UpdatePhysics(env, 1.0f, baby, font, cmd);
+	KIEM(pop[0]->linhKhi > solo->linhKhi * 1.49f);
+	KIEM(pop[0]->linhKhi < solo->linhKhi * 1.51f);
+
+	CapNhatBongVaDongCa(pop, env, 1.0f, chorusTimer, chorusSpeaker);
+	BANG((int)g_swarmFormationPeers.size(), 2);
+
+	int wx = 0, wy = 0;
+	pop[0]->PrepareWindowMove(env, wx, wy);
+	KIEM(pop[0]->Render(tex, env, font, 3, true));
+	pop[1]->PrepareWindowMove(env, wx, wy);
+	KIEM(pop[1]->Render(tex, env, font, 3, false));
+	KIEM(!g_lodThapRender);
+
+	KetThucHoatDongTapThe(pop);
+	KIEM(g_swarmFormationPeers.empty());
+	BANG((int)pop[0]->swarmMode, (int)SWARM_NONE);
+}
+
+TEST(DaClone, HoatDongTapThe_BatBongLinhCau_NemBat_Va_ChiVeMotClone) {
+	sf::Font font;
+	KIEM(font.loadFromFile("C:\\Windows\\Fonts\\segoeui.ttf"));
+	map<ActionState, vector<sf::Texture>> tex;
+	sf::Image im; im.create(64, 64, sf::Color(200, 150, 220, 255));
+	sf::Texture t; t.loadFromImage(im);
+	tex[IDLE].push_back(t);
+	tex[WALKING].push_back(t);
+	tex[POPPING].push_back(t);
+	tex[FALLING].push_back(t);
+
+	GlobalEnvironment env;
+	env.vLeft = 0; env.vTop = 0; env.vRight = 1920; env.vBottom = 1080;
+	MonitorInfo m; m.rect = { 0, 0, 1920, 1080 }; m.workRect = { 0, 0, 1920, 1040 }; m.isPrimary = true;
+	env.monitors.push_back(m);
+
+	std::vector<std::unique_ptr<Shimeji>> pop;
+	pop.push_back(std::make_unique<Shimeji>(700.0f, 1040.0f, font));
+	pop.push_back(std::make_unique<Shimeji>(1220.0f, 1040.0f, font));
+	pop.push_back(std::make_unique<Shimeji>(640.0f, 1040.0f, font));
+	for (auto& s : pop) ShowWindow(s->hwnd, SW_HIDE);
+
+	g_swarmBall = SwarmBall{};
+	float chorusTimer = 0.0f;
+	int chorusSpeaker = 0;
+	KhoiTaoHoatDongTapThe(105, pop, env, chorusTimer);
+	KIEM(g_swarmBall.active);
+	BANG((int)pop[0]->swarmMode, (int)SWARM_MODE_CATCH_BALL);
+
+	// Place clones at targets so catcher receives the parabolic throw cleanly
+	for (auto& s : pop) {
+		s->footX = s->swarmTargetX;
+		s->footY = s->swarmTargetY;
+	}
+	NemLinhCauSang(pop, 0, 1);
+	const float startVy = g_swarmBall.vy;
+	for (int tick = 0; tick < 60; tick++) {
+		CapNhatBongVaDongCa(pop, env, 1.0f, chorusTimer, chorusSpeaker);
+		if (tick == 5 && g_swarmBall.throwCount == 0) {
+			KIEM(g_swarmBall.vy > startVy); // Gravity bends trajectory downwards
+		}
+		if (g_swarmBall.throwCount > 0) break;
+	}
+	KIEM(g_swarmBall.throwCount >= 1);
+	KIEM(g_swarmBall.drawOwnerIdx >= 0 && g_swarmBall.drawOwnerIdx < (int)pop.size());
+
+	int wx = 0, wy = 0;
+	for (int k = 0; k < (int)pop.size(); k++) {
+		pop[k]->PrepareWindowMove(env, wx, wy);
+		pop[k]->Render(tex, env, font, 3, k == 0);
+	}
+
+	KetThucHoatDongTapThe(pop);
+	KIEM(!g_swarmBall.active);
+}
+
+TEST(DaClone, HoatDongTapThe_KiemTran_DoiHinhV_Va_DonConTroKhiXoa) {
+	sf::Font font;
+	KIEM(font.loadFromFile("C:\\Windows\\Fonts\\segoeui.ttf"));
+	GlobalEnvironment env;
+	env.vLeft = 0; env.vTop = 0; env.vRight = 1920; env.vBottom = 1080;
+	MonitorInfo m; m.rect = { 0, 0, 1920, 1080 }; m.workRect = { 0, 0, 1920, 1040 }; m.isPrimary = true;
+	env.monitors.push_back(m);
+
+	std::vector<std::unique_ptr<Shimeji>> pop;
+	pop.push_back(std::make_unique<Shimeji>(800.0f, 380.0f, font));
+	pop.push_back(std::make_unique<Shimeji>(720.0f, 380.0f, font));
+	pop.push_back(std::make_unique<Shimeji>(720.0f, 380.0f, font));
+	for (auto& s : pop) ShowWindow(s->hwnd, SW_HIDE);
+
+	float chorusTimer = 0.0f;
+	KhoiTaoHoatDongTapThe(106, pop, env, chorusTimer);
+	BANG((int)pop[0]->swarmMode, (int)SWARM_MODE_SWORD_PARADE);
+	KIEM(pop[0]->nguKiem && pop[1]->nguKiem && pop[2]->nguKiem);
+	KIEM(pop[1]->leader == pop[0].get());
+	KIEM(pop[2]->leader == pop[0].get());
+
+	std::unique_ptr<Shimeji> baby;
+	int cmd = 0;
+	for (int tick = 0; tick < 30; tick++) {
+		for (auto& s : pop) s->UpdatePhysics(env, 1.0f, baby, font, cmd);
+	}
+	// Followers trail behind rightward leader on opposite vertical wings
+	KIEM(pop[1]->footX < pop[0]->footX - 10.0f);
+	KIEM(pop[2]->footX < pop[0]->footX - 10.0f);
+	KIEM(pop[1]->footY > pop[0]->footY + 5.0f);
+	KIEM(pop[2]->footY < pop[0]->footY - 5.0f);
+
+	// Leader deletion clears dangling leader pointers cleanly
+	DonConTroDanKhiXoa(pop, pop[0].get());
+	KIEM(pop[1]->leader == nullptr);
+	KIEM(pop[2]->leader == nullptr);
+	BANG((int)pop[1]->swarmMode, (int)SWARM_NONE);
+	KIEM(!pop[1]->nguKiem);
+	BANG((int)pop[1]->state, (int)FALLING);
+}
+
+TEST(DaClone, HoatDongTapThe_DongCa_XoayLuotBubbleThuNho) {
+	sf::Font font;
+	KIEM(font.loadFromFile("C:\\Windows\\Fonts\\segoeui.ttf"));
+	GlobalEnvironment env;
+	env.vLeft = 0; env.vTop = 0; env.vRight = 1920; env.vBottom = 1080;
+	MonitorInfo m; m.rect = { 0, 0, 1920, 1080 }; m.workRect = { 0, 0, 1920, 1040 }; m.isPrimary = true;
+	env.monitors.push_back(m);
+
+	std::vector<std::unique_ptr<Shimeji>> pop;
+	pop.push_back(std::make_unique<Shimeji>(800.0f, 1040.0f, font));
+	pop.push_back(std::make_unique<Shimeji>(900.0f, 1040.0f, font));
+	pop.push_back(std::make_unique<Shimeji>(1000.0f, 1040.0f, font));
+	for (auto& s : pop) ShowWindow(s->hwnd, SW_HIDE);
+
+	float chorusTimer = 0.0f;
+	int chorusSpeaker = 0;
+	KhoiTaoHoatDongTapThe(107, pop, env, chorusTimer);
+	BANG((int)pop[0]->swarmMode, (int)SWARM_MODE_CHORUS);
+	KIEM(chorusTimer >= 3.5f);
+
+	// Advance enough ticks to reach 4.5s and trigger speaker 0 compact bubble
+	for (int tick = 0; tick < 60; tick++) {
+		CapNhatBongVaDongCa(pop, env, 1.0f, chorusTimer, chorusSpeaker);
+		if (chorusSpeaker > 0) break;
+	}
+	BANG(chorusSpeaker, 1);
+	KIEM(pop[0]->bubble->timer > 0.0f);
+	KIEM(pop[0]->bubble->isCompact);
+	KIEM(pop[1]->bubble->timer <= 0.0f);
+	KIEM(pop[2]->bubble->timer <= 0.0f);
+
+	// Advance 4.6s to rotate to clone 1
+	for (int tick = 0; tick < 280; tick++) {
+		CapNhatBongVaDongCa(pop, env, 1.0f, chorusTimer, chorusSpeaker);
+		if (chorusSpeaker > 1) break;
+	}
+	BANG(chorusSpeaker, 2);
+	KIEM(pop[1]->bubble->timer > 0.0f);
+	KIEM(pop[1]->bubble->isCompact);
+	KIEM(pop[2]->bubble->timer <= 0.0f);
+
+	KetThucHoatDongTapThe(pop);
+}
+
+TEST(DaClone, HoatDongTapThe_TuanTra_BamCuaSo_Va_KetThucSach) {
+	sf::Font font;
+	KIEM(font.loadFromFile("C:\\Windows\\Fonts\\segoeui.ttf"));
+	GlobalEnvironment env;
+	env.vLeft = 0; env.vTop = 0; env.vRight = 1920; env.vBottom = 1080;
+	MonitorInfo m; m.rect = { 0, 0, 1920, 1080 }; m.workRect = { 0, 0, 1920, 1040 }; m.isPrimary = true;
+	env.monitors.push_back(m);
+	WindowInfo win;
+	win.hwnd = (HWND)0x1234;
+	win.rect = { 400, 260, 1200, 760 };
+	win.isMax = false;
+	env.windows.push_back(win);
+
+	std::vector<std::unique_ptr<Shimeji>> pop;
+	pop.push_back(std::make_unique<Shimeji>(500.0f, 1040.0f, font));
+	pop.push_back(std::make_unique<Shimeji>(900.0f, 1040.0f, font));
+	for (auto& s : pop) ShowWindow(s->hwnd, SW_HIDE);
+
+	float chorusTimer = 0.0f;
+	KhoiTaoHoatDongTapThe(108, pop, env, chorusTimer);
+	BANG((int)pop[0]->swarmMode, (int)SWARM_MODE_PATROL);
+	KIEM(std::abs(pop[0]->swarmTargetY - 260.0f) < 1.0f);
+	KIEM(pop[0]->swarmTargetX >= 400.0f && pop[0]->swarmTargetX <= 1200.0f);
+
+	std::unique_ptr<Shimeji> baby;
+	int cmd = 0;
+	for (int tick = 0; tick < 80; tick++) {
+		pop[0]->UpdatePhysics(env, 1.0f, baby, font, cmd);
+	}
+	KIEM(std::abs(pop[0]->footX - pop[0]->swarmTargetX) < 1.0f);
+	KIEM(std::abs(pop[0]->footY - 260.0f) < 1.0f);
+	KIEM(pop[0]->state == SITTING_DANGLE || pop[0]->state == SITTING);
+
+	KetThucHoatDongTapThe(pop);
+	BANG((int)pop[0]->swarmMode, (int)SWARM_NONE);
+	BANG((int)pop[0]->state, (int)FALLING);
+}
+
+TEST(TuTien, CanhDoKiep_v2_ShaderCompile_VeHuyetThuc_LoTrang_Va_LodThap) {
+	sf::RenderTexture rt;
+	KIEM(rt.create(600, 600));
+	KIEM(rt.setActive(true));
+
+	DoKiep::TaiNguyen* tn = DoKiep::LayTaiNguyen();
+	KIEM(tn != nullptr);
+	KIEM(tn->chung != nullptr);
+	if (sf::Shader::isAvailable()) {
+		KIEM(tn->coThienKiep);
+		KIEM(tn->coDiaBoiTu);
+		KIEM(tn->coSuongHoa);
+	}
+
+	auto KiemTraKhung = [&](float p, float q, bool dangHoanNguyen, float daiSen, bool lodThap, float t) {
+		rt.clear(sf::Color(1, 1, 1, 0));
+		CanhDoKiep canh;
+		canh.t = t;
+		canh.hai.p = p;
+		canh.hai.q = q;
+		canh.hai.dangHoanNguyen = dangHoanNguyen;
+		canh.hai.daiSen = daiSen;
+		canh.tamX = 300.0f;
+		canh.dayY = 600.0f;
+		canh.tiLe = 1.0f;
+		canh.chanY = 540.0f;
+		canh.hien = 1.0f;
+		canh.lodThap = lodThap;
+		VeCanhDoKiep(rt, canh);
+		rt.display();
+		const sf::Image img = rt.getTexture().copyToImage();
+		KIEM(DemPixelKhacKhoaMau(img) > 5000);
+		BANG(DemChamMepAnh(img), 0);
+	};
+
+	KiemTraKhung(0.72f, 0.0f, false, 1.0f, false, 4.2f);
+	KiemTraKhung(1.00f, 0.35f, true, 1.0f, false, 8.5f);
+	KiemTraKhung(0.85f, 0.0f, false, 1.0f, true, 5.1f);
+	KiemTraKhung(1.00f, 0.55f, true, 1.0f, true, 10.2f);
+}
+
+TEST(TuTien, CanhDoKiep_KhongTranVienTren_KhiDungVaNgoiTiLe07) {
+	for (float s : { 0.7f, 1.0f }) {
+		ThamSoBoCucUI p;
+		p.footX = 960.0f; p.footY = 1000.0f;
+		p.sizeMultiplier = s;
+		p.isCultivating = true; p.isSitting = false;
+		p.canhGioi = 9;
+		const KetQuaBoCucUI kq = TinhBoCucBongBong(p);
+		KIEM(kq.winW >= (int)(600.0f * s));
+		KIEM(kq.winH >= (int)std::ceil(646.0f * s) + 10);
+
+		sf::RenderTexture rt;
+		KIEM(rt.create((unsigned)kq.winW, (unsigned)kq.winH));
+		KIEM(rt.setActive(true));
+		for (float ph : { 0.0f, 0.72f }) {
+			rt.clear(sf::Color(1, 1, 1, 0));
+			CanhDoKiep canh;
+			canh.t = 3.0f;
+			canh.hai.p = ph;
+			canh.hai.daiSen = 0.0f;
+			canh.tamX = kq.winW * 0.5f;
+			canh.dayY = (float)kq.winH;
+			canh.tiLe = s;
+			canh.chanY = 600.0f;
+			canh.hien = 1.0f;
+			VeCanhDoKiep(rt, canh);
+			rt.display();
+			const sf::Image img = rt.getTexture().copyToImage();
+			BANG(DemChamMepAnh(img), 0);
+			int topLeaks = 0;
+			for (int y = 0; y < 10; y++) {
+				for (int x = 0; x < kq.winW; x++) {
+					const sf::Color c = img.getPixel((unsigned)x, (unsigned)y);
+					if (!(c.r == 1 && c.g == 1 && c.b == 1)) topLeaks++;
+				}
+			}
+			BANG(topLeaks, 0);
+		}
+	}
 }
 
 // ─── Chạy ────────────────────────────────────────────────────

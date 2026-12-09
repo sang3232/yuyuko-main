@@ -633,9 +633,106 @@ struct CanhDoKiep {
 	float lechTam = 0.0f; // Trăng cao hơn vị trí mặc định bao nhiêu
 	float chanY = 540.0f; // Chân nhân vật trong khung mẫu
 	float hien = 1.0f; // Độ hiện của trăng, lúc đột phá trăng sinh ra từ vụ nổ
+	bool lodThap = false; // True khi nhiều clone (>3) và là clone phụ: hạ octave noise, bỏ pass phụ
 };
 
+namespace TuTienAnhSang {
+	static const sf::BlendMode TRON_NHAN_ALPHA(sf::BlendMode::One, sf::BlendMode::OneMinusSrcAlpha);
+	static const sf::BlendMode CONG_NHAN_ALPHA(sf::BlendMode::One, sf::BlendMode::One);
+	// Chỉ phủ lên chỗ đã có hình: sương trên nền trống sẽ thành đốm, còn trên vật thì mịn
+	static const sf::BlendMode PHU_LEN_VAT(sf::BlendMode::DstAlpha, sf::BlendMode::OneMinusSrcAlpha, sf::BlendMode::Add, sf::BlendMode::Zero, sf::BlendMode::One, sf::BlendMode::Add);
+	enum { DOM_TIM, DOM_XANH, DOM_TRANG, DOM_VANG, DOM_DEN, SO_DOM };
+	static const int O_DOM = 64;
+
+	static const char* NGUON_CHUNG = R"GLSL(
+uniform sampler2D uN, uX;
+uniform float uT, uM, uA, uH;
+#define P (gl_TexCoord[0].xy)
+#define TAU 6.2831853
+#define ss smoothstep
+#define OVER(c,al) {float k_=clamp(al,0.,1.);mau=mau*(1.-k_)+(c)*k_;anpha=anpha+(1.-anpha)*k_;}
+const mat2 M2=mat2(1.6,1.2,-1.2,1.6);
+float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return texture2D(uN,(i+f+.5)/256.).r;}
+float fbm(vec2 p){float s=0.,a=.5;for(int i=0;i<5;i++){s+=a*vn(p);p=M2*p+vec2(3.1,1.7);a*=.5;}return s*1.032;}
+float fbm3(vec2 p){float s=0.,a=.5;for(int i=0;i<3;i++){s+=a*vn(p);p=M2*p+vec2(3.1,1.7);a*=.5;}return s*1.143;}
+float rid(vec2 p){float s=0.,a=.5;for(int i=0;i<4;i++){s+=a*(1.-abs(2.*vn(p)-1.));p=M2*p+vec2(3.1,1.7);a*=.5;}return s*1.067;}
+float n1(float x){float i=floor(x),f=x-i;return mix(texture2D(uN,vec2((mod(i,256.)+.5)/256.,.369140625)).g,texture2D(uN,vec2((mod(i+1.,256.)+.5)/256.,.369140625)).g,f);}
+float mepKhung(){return ss(0.,36.,min(min(P.x,600.-P.x),P.y));}
+float sq(float x){return x*x;}
+)GLSL";
+
+	struct AnhSangChung {
+		sf::Texture nhieu, dom;
+		std::vector<sf::Uint8> nb;
+	};
+
+	static AnhSangChung* LayAnhSangChung() {
+		static AnhSangChung* c = nullptr;
+		if (c) return c;
+		c = new AnhSangChung();
+		c->nb.resize(256 * 256 * 4);
+		sf::Uint32 hat = 1234567u;
+		for (size_t i = 0; i < c->nb.size(); i++) { hat = hat * 1664525u + 1013904223u; c->nb[i] = (sf::Uint8)(hat >> 24); }
+		c->nhieu.create(256, 256);
+		c->nhieu.update(c->nb.data());
+		c->nhieu.setSmooth(true);
+		c->nhieu.setRepeated(true);
+
+		const sf::Color TAM[SO_DOM] = { sf::Color(255, 235, 255), sf::Color(190, 250, 255), sf::Color(255, 255, 255), sf::Color(255, 245, 200), sf::Color(255, 225, 150) };
+		const sf::Color VIEN[SO_DOM] = { sf::Color(200, 80, 255), sf::Color(80, 215, 255), sf::Color(205, 250, 255), sf::Color(255, 200, 90), sf::Color(255, 170, 60) };
+		sf::Image anhDom; anhDom.create(O_DOM * SO_DOM, O_DOM, sf::Color(0, 0, 0, 0));
+		for (int o = 0; o < SO_DOM; o++) for (int y = 0; y < O_DOM; y++) for (int x = 0; x < O_DOM; x++) {
+			float dx = x + 0.5f - O_DOM / 2.0f, dy = y + 0.5f - O_DOM / 2.0f, k = sqrt(dx * dx + dy * dy) / (O_DOM / 2.0f);
+			if (k >= 1.0f) continue;
+			float a = k < 0.35f ? 1.0f - 0.45f * (k / 0.35f) : 0.55f * (1.0f - (k - 0.35f) / 0.65f);
+			sf::Color cl = k < 0.35f ? PhaMau(TAM[o], VIEN[o], k / 0.35f) : VIEN[o];
+			anhDom.setPixel(o * O_DOM + x, y, sf::Color((sf::Uint8)(cl.r * a), (sf::Uint8)(cl.g * a), (sf::Uint8)(cl.b * a), (sf::Uint8)(255.0f * a)));
+		}
+		c->dom.loadFromImage(anhDom);
+		c->dom.setSmooth(true);
+		return c;
+	}
+
+	static void VeQuadShader(sf::RenderTarget& dich, const sf::RenderStates& goc, sf::Shader& sh, const sf::BlendMode& tron, float x0 = 0.0f, float y0 = 0.0f, float x1 = 600.0f, float y1 = 600.0f, float minY = 0.0f) {
+		x0 = std::max(0.0f, x0); y0 = std::max(minY, y0); x1 = std::min(600.0f, x1); y1 = std::min(600.0f, y1);
+		if (x1 <= x0 || y1 <= y0) return;
+		sf::Vertex q[4] = {
+			sf::Vertex(sf::Vector2f(x0, y0), sf::Color::White, sf::Vector2f(x0, y0)),
+			sf::Vertex(sf::Vector2f(x1, y0), sf::Color::White, sf::Vector2f(x1, y0)),
+			sf::Vertex(sf::Vector2f(x1, y1), sf::Color::White, sf::Vector2f(x1, y1)),
+			sf::Vertex(sf::Vector2f(x0, y1), sf::Color::White, sf::Vector2f(x0, y1))
+		};
+		sf::RenderStates st = goc;
+		st.shader = &sh;
+		st.blendMode = tron;
+		dich.draw(q, 4, sf::TriangleFan, st);
+	}
+
+	static void ThemDomVaoDem(std::vector<sf::Vertex>& vDom, int o, sf::Vector2f p, float r, float al) {
+		if (al <= 0.0f || r <= 0.1f) return;
+		sf::Uint8 a = (sf::Uint8)(255.0f * std::min(1.0f, al));
+		sf::Color cl(a, a, a, a);
+		float u0 = (float)o * O_DOM, u1 = u0 + O_DOM;
+		sf::Vertex d0(p + sf::Vector2f(-r, -r), cl, sf::Vector2f(u0, 0.0f));
+		sf::Vertex d1(p + sf::Vector2f(r, -r), cl, sf::Vector2f(u1, 0.0f));
+		sf::Vertex d2(p + sf::Vector2f(r, r), cl, sf::Vector2f(u1, (float)O_DOM));
+		sf::Vertex d3(p + sf::Vector2f(-r, r), cl, sf::Vector2f(u0, (float)O_DOM));
+		vDom.push_back(d0); vDom.push_back(d1); vDom.push_back(d2);
+		vDom.push_back(d0); vDom.push_back(d2); vDom.push_back(d3);
+	}
+
+	static void XaDomTuDem(sf::RenderTarget& dich, const sf::RenderStates& goc, const sf::Texture& domTex, std::vector<sf::Vertex>& vDom, const sf::BlendMode& tron) {
+		if (vDom.empty()) return;
+		sf::RenderStates st = goc;
+		st.texture = &domTex;
+		st.blendMode = tron;
+		dich.draw(vDom.data(), vDom.size(), sf::Triangles, st);
+		vDom.clear();
+	}
+}
+
 namespace DoKiep {
+	using namespace TuTienAnhSang;
 	static const float HAI_PI = 6.28318531f;
 	static const float CX = 300.0f, R_TRANG = 128.0f, R_DEN = 62.0f;
 	static const float NGHIENG = -0.17f, DET = 0.13f;
@@ -659,7 +756,7 @@ namespace DoKiep {
 	static float Ss(float a, float b, float x) { float u = std::max(0.0f, std::min(1.0f, (x - a) / (b - a))); return u * u * (3.0f - 2.0f * u); }
 	static float Ngau(double n) { double s = sin(n * 12.9898) * 43758.5453; return (float)(s - floor(s)); }
 	static float Bat(float x) { const float c = 1.70158f, u = x - 1.0f; return 1.0f + (c + 1.0f) * u * u * u + c * u * u; } // Nảy quá đà rồi về 1
-	static float Mep(float x, float y) { return Ss(0.0f, 36.0f, std::min({ x, 600.0f - x, y, 600.0f - y })); } // Tan dần trước khi chạm mép cửa sổ
+	static float Mep(float x, float y) { return Ss(5.0f, 36.0f, std::min({ x, 600.0f - x, y, 600.0f - y })); } // Tan dần trước khi chạm mép cửa sổ (chừa 5px cho bề rộng vệt/cánh hoa)
 	static sf::Color VoiA(sf::Color c, float a) { c.a = (sf::Uint8)(255.0f * std::max(0.0f, std::min(1.0f, a))); return c; }
 	static sf::Color BaNac(const sf::Color* d, float k) { return k < 0.5f ? PhaMau(d[0], d[1], k * 2.0f) : PhaMau(d[1], d[2], (k - 0.5f) * 2.0f); }
 	static float BanKinhHoa(int i) { return (RUNG_HOA[i].dam ? 25.0f : 19.0f) + ((i * 3) % 4) * 2.0f; }
@@ -714,7 +811,7 @@ namespace DoKiep {
 	// Quầng nhiều nấc màu: k đi từ 0 tại r0 tới 1 tại r1, phần trong r0 lấp bằng nấc đầu
 	struct Moc { float k; sf::Color c; };
 	static void ThemQuangNac(Dem& v, sf::Vector2f tam, float r0, float r1, float detY, const Moc* m, int n) {
-		const int N = 56;
+		const int N = 72;
 		auto diem = [&](int i, float r) { float a = (i % N) * HAI_PI / N; return tam + sf::Vector2f(cos(a) * r, sin(a) * r * detY); };
 		for (int i = 0; i < N; i++) {
 			if (r0 > 0.5f) Tg(v, tam, m[0].c, diem(i, r0), m[0].c, diem(i + 1, r0), m[0].c);
@@ -723,6 +820,19 @@ namespace DoKiep {
 				Tu(v, diem(i, ra), m[s].c, diem(i, rb), m[s + 1].c, diem(i + 1, rb), m[s + 1].c, diem(i + 1, ra), m[s].c);
 			}
 		}
+	}
+	// Quầng tròn mềm nhiều nấc để màn che rải hạt đều tròn, không có cạnh đa giác
+	static void ThemQuangTron(Dem& v, sf::Vector2f tam, float r, sf::Color c) {
+		if (c.a == 0 || r <= 0.5f) return;
+		const float a0 = c.a / 255.0f;
+		Moc m[5] = {
+			{ 0.0f, c },
+			{ 0.30f, VoiA(c, a0 * 0.68f) },
+			{ 0.58f, VoiA(c, a0 * 0.28f) },
+			{ 0.82f, VoiA(c, a0 * 0.07f) },
+			{ 1.0f, VoiA(c, 0.0f) }
+		};
+		ThemQuangNac(v, tam, 0.0f, r, 1.0f, m, 5);
 	}
 	// Viền elip có bề dày, vẽ được một cung
 	static void ThemVien(Dem& v, sf::Vector2f tam, float rx, float ry, float xoay, float day, sf::Color c, float tu = 0.0f, float cung = HAI_PI) {
@@ -811,11 +921,140 @@ namespace DoKiep {
 		dich.draw(v.data(), v.size(), sf::Triangles);
 	}
 
-	struct TaiNguyen { sf::Texture trangTrang, trangDo, hoa; bool coHoa = false; };
+	static const char* NGUON_THIEN_KIEP = R"GLSL(
+uniform vec2 uTam;
+uniform float uP, uQ, uFlash, uLod, uDinh;
+void main(){
+vec2 d=P-uTam;
+float r=length(d);
+if(r<26.||r>236.){gl_FragColor=vec4(0.);return;}
+float ang=atan(d.y,d.x);
+float swirl=r*.012-uT*.16;
+vec2 dir=vec2(cos(ang*2.+swirl),sin(ang*2.+swirl))*(1.1+r*.007);
+float c1=uLod>.5?fbm3(dir+vec2(uT*.04,-uT*.03)):fbm(dir+vec2(uT*.04,-uT*.03));
+float c2=rid(vec2(ang*2.+uT*.15,r*.02-uT*.09));
+float env=ss(42.,98.,r)*pow(1.-ss(136.,232.,r),1.35);
+float cl=clamp(c1*.68+c2*.32,0.,1.);
+float veins=pow(c2,3.4)*ss(.25,.75,c1);
+
+float qIn=smoothstep(0.,.17,uQ);
+float qWave=smoothstep(.14,.38,uQ);
+float qCool=smoothstep(.55,.92,uQ);
+float blood=max(uP*(1.-qWave),qIn*(1.-qWave));
+float storm=clamp(max(blood,qWave*(1.-qCool)),0.,1.);
+
+vec3 colBach=vec3(.24,.38,.72);
+vec3 colHuyet=mix(vec3(.32,.04,.34),vec3(.78,.14,.84),cl);
+vec3 colVein=vec3(1.,.48,.92);
+vec3 colTrang=mix(vec3(.30,.58,1.),vec3(.88,.96,1.),cl);
+
+vec3 col=mix(colBach,colHuyet,blood);
+col+=colVein*veins*blood*.95;
+col=mix(col,colTrang,qWave*(1.-qCool));
+
+float waveRing=qWave*(1.-qCool)*exp(-abs(r-(52.+uQ*152.))/26.)*(.5+.7*c2);
+col+=vec3(.82,.94,1.)*waveRing*1.2;
+
+float flashZone=.45+.55*sin(ang*2.+uT*4.7)*cos(ang*2.-uT*3.1);
+float arcFilaments=pow(c2,5.8)*env*ss(.30,.82,c1);
+float flashGlow=uFlash*(pow(c2,1.9)*env*(.45+.55*cl)*(0.5+0.5*flashZone)+arcFilaments*1.65);
+vec3 flashCol=mix(vec3(.92,.36,1.),vec3(.80,.92,1.),qWave);
+col+=mix(flashCol,vec3(1.,.78,1.),arcFilaments)*flashGlow*1.45;
+
+float baseAlpha=mix(0.0,0.56,blood);
+baseAlpha=mix(baseAlpha,0.50,qWave*(1.-qCool));
+float a=(baseAlpha*ss(.24,.82,cl)*storm+waveRing*.42+flashGlow*.58)*env*uM;
+float mepV=ss(2.,30.,min(min(P.x,600.-P.x),P.y+uDinh));
+gl_FragColor=vec4(clamp(col,0.,1.)*a,clamp(a,0.,1.))*mepV;
+}
+)GLSL";
+
+	static const char* NGUON_DIA_BOI_TU = R"GLSL(
+uniform vec2 uTam;
+uniform vec4 uDisk;
+uniform vec3 uTuy;
+uniform float uPass, uLod;
+void main(){
+vec2 d=P-uTam;
+float cn=cos(-0.17),sn=sin(-0.17);
+float xd=d.x*cn+d.y*sn;
+float yd=(-d.x*sn+d.y*cn)/0.13;
+float r=length(vec2(xd,yd));
+float r0=uDisk.x,r1=uDisk.y,mo=uDisk.z,Rk=uDisk.w;
+float rScale=1.+0.22*uTuy.y;
+float rN=r/max(rScale,0.01);
+if(mo<=0.001||rN<r0*.78||rN>r1*1.06){gl_FragColor=vec4(0.);return;}
+
+float sideMask=uPass<0.5?(1.-smoothstep(-6.,6.,yd)):smoothstep(-6.,6.,yd);
+float coreDist=length(d);
+if(uPass<0.5&&coreDist<Rk*.92){gl_FragColor=vec4(0.);return;}
+
+float k=clamp((rN-r0)/max(r1-r0,1.),0.,1.);
+float vis=smoothstep(k-0.12,k+0.08,mo*1.18)*(1.-smoothstep(k-0.25,k+0.12,uTuy.y*1.35-0.25))*(1.-smoothstep(275.,305.,r));
+float edgeR=smoothstep(r0*.78,r0*1.02,rN)*(1.-smoothstep(r1*.85,r1*1.05,rN));
+vis*=edgeR*sideMask;
+if(vis<=0.002){gl_FragColor=vec4(0.);return;}
+
+float ang=atan(yd,xd);
+float shear=uTuy.z*uT*(18./max(sqrt(r),12.));
+vec2 sp=vec2(cos(ang+shear),sin(ang+shear))*2.4+vec2(r*.038,r*.012-uT*.15*uTuy.z);
+float p1=uLod>.5?fbm3(sp):fbm(sp);
+float p2=uLod>.5?p1:rid(sp*1.55+vec2(2.3,1.7));
+float streak=clamp(pow(p1,.9)*.65+pow(p2,2.1)*.55,0.,1.2);
+
+float doppler=clamp(0.95-0.48*(xd/max(r,1.))*uTuy.z,0.42,1.48);
+
+vec3 warmCol=mix(vec3(1.,.86,.96),vec3(.88,.24,.76),smoothstep(0.,.55,k));
+warmCol=mix(warmCol,vec3(.38,.12,.75),smoothstep(.50,1.,k));
+vec3 coldCol=mix(vec3(.92,.97,1.),vec3(.48,.72,1.),smoothstep(0.,.6,k));
+coldCol=mix(coldCol,vec3(.24,.34,.88),smoothstep(.55,1.,k));
+vec3 col=mix(warmCol,coldCol,uTuy.x);
+
+float photon=exp(-abs(coreDist-(Rk+2.5))/2.4)*smoothstep(0.15,0.85,mo)*(1.-uTuy.y)*(uPass>.5?1.:0.35);
+vec3 photonCol=mix(vec3(1.,.90,.98),vec3(.92,.97,1.),uTuy.x);
+
+vec3 finalCol=col*(0.45+0.95*streak)*doppler+photonCol*photon*1.15;
+float al=clamp((0.28+0.72*pow(1.-k,1.1))*vis*(0.45+0.65*streak)*min(doppler,1.25)+photon*0.65,0.,1.)*uM;
+gl_FragColor=vec4(clamp(finalCol,0.,1.)*al,al)*mepKhung();
+}
+)GLSL";
+
+	static const char* NGUON_SUONG_DO_KIEP = R"GLSL(
+uniform float uMau, uQSong;
+void main(){
+if(P.y<380.){gl_FragColor=vec4(0.);return;}
+float m=uMau;
+if(uQSong>=0.){float k=abs(P.x-300.)/290.;m=1.-smoothstep(0.26+0.16*k,0.40+0.16*k,uQSong);}
+float n=fbm3(vec2(P.x*.012+uT*.045,P.y*.026-uT*.025));
+float n2=fbm3(vec2(P.x*.022-uT*.03,P.y*.04+3.));
+float yMask=smoothstep(382.,465.,P.y)*(1.-smoothstep(575.,600.,P.y));
+float xMask=smoothstep(12.,68.,P.x)*(1.-smoothstep(532.,588.,P.x));
+vec3 colBach=vec3(.72,.84,1.);
+vec3 colHuyet=vec3(.96,.30,.78);
+vec3 col=mix(colBach,colHuyet,m);
+float a=clamp((0.12+0.24*smoothstep(0.32,0.75,n*.65+n2*.35))*yMask*xMask*uM,0.,0.36);
+gl_FragColor=vec4(col*a,a);
+}
+)GLSL";
+
+	struct TaiNguyen {
+		sf::Texture trangTrang, trangDo, hoa;
+		bool coHoa = false;
+		const AnhSangChung* chung = nullptr;
+		sf::Shader thienKiep, diaBoiTu, suongHoa;
+		bool coThienKiep = false, coDiaBoiTu = false, coSuongHoa = false;
+	};
 	static TaiNguyen* LayTaiNguyen() {
 		static TaiNguyen* tn = nullptr; // Cố ý không huỷ, cùng lý do với LayManChe
 		if (tn) return tn;
 		tn = new TaiNguyen();
+		tn->chung = LayAnhSangChung();
+		if (sf::Shader::isAvailable()) {
+			const string chungSrc = NGUON_CHUNG;
+			tn->coThienKiep = tn->thienKiep.loadFromMemory(chungSrc + NGUON_THIEN_KIEP, sf::Shader::Fragment);
+			tn->coDiaBoiTu = tn->diaBoiTu.loadFromMemory(chungSrc + NGUON_DIA_BOI_TU, sf::Shader::Fragment);
+			tn->coSuongHoa = tn->suongHoa.loadFromMemory(chungSrc + NGUON_SUONG_DO_KIEP, sf::Shader::Fragment);
+		}
 		TaoAnhTrang(tn->trangTrang, sf::Color(255, 255, 255), sf::Color(238, 242, 248), sf::Color(174, 185, 207), sf::Color(110, 125, 160), 0.26f);
 		TaoAnhTrang(tn->trangDo, sf::Color(224, 85, 154), sf::Color(143, 26, 110), sf::Color(58, 10, 74), sf::Color(30, 0, 50), 0.32f);
 		// Ảnh ghép hoa: hai hàng đầu màu trắng, hai hàng sau màu huyết. Máy không dựng được thì cảnh vẫn chạy, chỉ không có hoa.
@@ -840,11 +1079,17 @@ namespace DoKiep {
 		const sf::RenderStates& thuong;
 		const sf::RenderStates& cong;
 		Dem& v;
+		Dem& vDom;
 		const CanhDoKiep& c;
 		TaiNguyen* tn;
-		float t, cy;
+		float t, cy, dinhThem;
 		void XaThuong() { if (!v.empty()) { dich.draw(v.data(), v.size(), sf::Triangles, thuong); v.clear(); } }
 		void XaCong() { if (!v.empty()) { dich.draw(v.data(), v.size(), sf::Triangles, cong); v.clear(); } }
+		void ThemDom(int o, sf::Vector2f p, float r, float al) { ThemDomVaoDem(vDom, o, p, r, al * Mep(p.x, p.y)); }
+		void XaDom(const sf::BlendMode& tron = CONG_NHAN_ALPHA) { if (tn && tn->chung) XaDomTuDem(dich, thuong, tn->chung->dom, vDom, tron); else vDom.clear(); }
+		void VeShader(sf::Shader& sh, const sf::BlendMode& tron, float x0 = 0.0f, float y0 = 0.0f, float x1 = 600.0f, float y1 = 600.0f, float minY = 0.0f) {
+			VeQuadShader(dich, thuong, sh, tron, x0, y0, x1, y1, minY);
+		}
 		sf::Vector2f Tam() const { return sf::Vector2f(CX, cy); }
 	};
 
@@ -962,9 +1207,15 @@ namespace DoKiep {
 	static void VeLoiDen(Ve& ve, float Rk, float aLens) {
 		if (Rk <= 0.5f) return;
 		if (aLens > 0.0f) {
-			float lw = 48.0f * std::min(1.0f, Rk / R_DEN);
-			Moc m[4] = { { 0.0f, VoiA(MAU_LENS[0], aLens) }, { 0.3f, VoiA(MAU_LENS[1], 0.95f * aLens) }, { 0.65f, VoiA(MAU_LENS[2], 0.45f * aLens) }, { 1.0f, VoiA(MAU_LENS[3], 0.0f) } };
-			ThemQuangNac(ve.v, ve.Tam() - sf::Vector2f(0.0f, lw * 0.18f), Rk - 2.0f, Rk + lw, 1.0f, m, 4);
+			float lw = 52.0f * std::min(1.0f, Rk / R_DEN);
+			Moc m[5] = {
+				{ 0.0f, VoiA(MAU_LENS[0], aLens) },
+				{ 0.24f, VoiA(MAU_LENS[1], 0.90f * aLens) },
+				{ 0.52f, VoiA(MAU_LENS[2], 0.44f * aLens) },
+				{ 0.78f, VoiA(MAU_LENS[3], 0.13f * aLens) },
+				{ 1.0f, VoiA(MAU_LENS[3], 0.0f) }
+			};
+			ThemQuangNac(ve.v, ve.Tam(), Rk - 2.0f, Rk + lw, 1.0f, m, 5);
 			ve.XaCong();
 		}
 		ThemTron(ve.v, ve.Tam(), Rk, sf::Color(4, 2, 7));
@@ -975,8 +1226,14 @@ namespace DoKiep {
 	// Lõi lỗ trắng: âm bản của hố đen, viền tối và ruột trắng. van tăng dần thì ruột trắng nguội thành mặt trăng.
 	static void VeLoiTrang(Ve& ve, float Rt, float day, float van, float aL) {
 		if (aL > 0.0f) {
-			Moc m[4] = { { 0.0f, VoiA(MAU_TRANG, aL) }, { 0.3f, VoiA(sf::Color(190, 220, 255), 0.9f * aL) }, { 0.65f, VoiA(sf::Color(110, 150, 255), 0.45f * aL) }, { 1.0f, VoiA(MAU_LANH[2], 0.0f) } };
-			ThemQuangNac(ve.v, ve.Tam(), std::max(0.0f, Rt - 2.0f), Rt + 58.0f, 1.0f, m, 4);
+			Moc m[5] = {
+				{ 0.0f, VoiA(MAU_TRANG, aL) },
+				{ 0.25f, VoiA(sf::Color(190, 220, 255), 0.88f * aL) },
+				{ 0.52f, VoiA(sf::Color(110, 150, 255), 0.44f * aL) },
+				{ 0.78f, VoiA(MAU_LANH[2], 0.12f * aL) },
+				{ 1.0f, VoiA(MAU_LANH[2], 0.0f) }
+			};
+			ThemQuangNac(ve.v, ve.Tam(), std::max(0.0f, Rt - 2.0f), Rt + 62.0f, 1.0f, m, 5);
 			ve.XaCong();
 		}
 		if (Rt > 0.5f) {
@@ -998,7 +1255,9 @@ namespace DoKiep {
 		for (int i = 0; i < 70; i++) {
 			float s = Ngau(i + 201), l = fmod(ve.t * (0.5f + s * 0.7f) + s * 9.0f, 1.0f), r = Rk + (330.0f - Rk) * (1.0f - l * l), g = i * 2.399f + l * l * 2.4f;
 			float x = CX + cos(g) * r, y = ve.cy + sin(g) * r * 0.72f, d = 10.0f + r * 0.09f;
-			ThemDoan(ve.v, sf::Vector2f(x, y), sf::Vector2f(x + cos(g) * d, y + sin(g) * d * 0.72f), 1.1f + s * 1.2f, VoiA((i % 3) ? MAU_VET : P_BAY, a * sin(l * PI) * Mep(x, y)));
+			sf::Vector2f p0(x, y), p1(x + cos(g) * d, y + sin(g) * d * 0.72f);
+			float mep = std::min(Mep(p0.x, p0.y), Mep(p1.x, p1.y));
+			ThemDoan(ve.v, p0, p1, 1.1f + s * 1.2f, VoiA((i % 3) ? MAU_VET : P_BAY, a * sin(l * PI) * mep));
 		}
 		ve.XaCong();
 	}
@@ -1008,7 +1267,9 @@ namespace DoKiep {
 		for (int i = 0; i < 70; i++) {
 			float s = Ngau(i + 201), l = fmod(ve.t * (0.5f + s * 0.7f) + s * 9.0f, 1.0f), r = Rk + (285.0f - Rk) * l * l, g = i * 2.399f - l * l * 2.4f;
 			float x = CX + cos(g) * r, y = ve.cy + sin(g) * r * 0.72f, d = 10.0f + r * 0.09f;
-			ThemDoan(ve.v, sf::Vector2f(x, y), sf::Vector2f(x + cos(g) * d, y + sin(g) * d * 0.72f), 1.1f + s * 1.2f, VoiA((i % 3) ? MAU_TRANG : MAU_LANH[1], a * sin(l * PI) * Mep(x, y)));
+			sf::Vector2f p0(x, y), p1(x + cos(g) * d, y + sin(g) * d * 0.72f);
+			float mep = std::min(Mep(p0.x, p0.y), Mep(p1.x, p1.y));
+			ThemDoan(ve.v, p0, p1, 1.1f + s * 1.2f, VoiA((i % 3) ? MAU_TRANG : MAU_LANH[1], a * sin(l * PI) * mep));
 		}
 		ve.XaCong();
 	}
@@ -1043,10 +1304,10 @@ namespace DoKiep {
 		for (int i = 0; i < 22; i++) {
 			float s = Ngau(i + 301), g = i * HAI_PI / 22.0f + s * 0.2f + ve.t * 0.05f * ((i % 2) ? 1.0f : -1.0f), cg = cos(g), sg = sin(g);
 			float L = (70.0f + s * 130.0f) * (0.65f + 0.35f * sin(ve.t * (1.4f + s) + i * 2.1f));
-			if (sg < 0.0f) L = std::min(L, (ve.cy - 8.0f) / (-sg * 0.86f) - Rt);
+			if (sg < 0.0f) L = std::min(L, (ve.cy + ve.dinhThem - 14.0f) / (-sg) - Rt);
 			if (L <= 4.0f) continue;
 			float w = 2.4f + s * 3.4f;
-			sf::Vector2f dau(CX + cg * (Rt + 1.0f), ve.cy + sg * (Rt + 1.0f)), cuoi(CX + cg * (Rt + L), ve.cy + sg * (Rt + L) * 0.86f), giua = (dau + cuoi) * 0.5f, doc(-sg, cg);
+			sf::Vector2f dau(CX + cg * (Rt + 1.0f), ve.cy + sg * (Rt + 1.0f)), cuoi(CX + cg * (Rt + L), ve.cy + sg * (Rt + L)), giua = (dau + cuoi) * 0.5f, doc(-sg, cg);
 			Tu(ve.v, dau + doc * w, c0, dau - doc * w, c0, giua - doc * (w * 0.5f), c1, giua + doc * (w * 0.5f), c1);
 			Tg(ve.v, giua - doc * (w * 0.5f), c1, giua + doc * (w * 0.5f), c1, cuoi, c2);
 		}
@@ -1143,6 +1404,131 @@ namespace DoKiep {
 		ve.XaCong();
 	}
 
+	static float TinhFlashThienLoi(float t, float cuongDo) {
+		if (cuongDo <= 0.01f) return 0.0f;
+		int tick = (int)floor(t / 0.08f);
+		float r = Ngau(tick * 13.7 + 1.1);
+		return (r > 0.45f) ? std::min(1.0f, 0.35f * cuongDo + 0.65f * cuongDo * r) : 0.0f;
+	}
+
+	static void VeThienKiepNen(Ve& ve, float p, float q, float flash) {
+		if (!ve.tn || !ve.tn->coThienKiep || !ve.tn->chung) return;
+		sf::Shader& sh = ve.tn->thienKiep;
+		sh.setUniform("uN", ve.tn->chung->nhieu);
+		sh.setUniform("uT", ve.t);
+		sh.setUniform("uM", ve.c.hien);
+		sh.setUniform("uTam", ve.Tam());
+		sh.setUniform("uP", p);
+		sh.setUniform("uQ", q);
+		sh.setUniform("uFlash", flash);
+		sh.setUniform("uLod", ve.c.lodThap ? 1.0f : 0.0f);
+		sh.setUniform("uDinh", ve.dinhThem);
+		float minY = -ve.dinhThem;
+		ve.VeShader(sh, CONG_NHAN_ALPHA, 62.0f, std::max(minY + 4.0f, ve.cy - 238.0f), 538.0f, ve.cy + 238.0f, minY);
+	}
+
+	static bool VeDiaBoiTuShader(Ve& ve, float r0, float r1, float moDia, float Rk, const TuyDia& op, bool nuaTruoc) {
+		if (moDia <= 0.001f) return true;
+		if (!ve.tn || !ve.tn->coDiaBoiTu || !ve.tn->chung) return false;
+		sf::Shader& sh = ve.tn->diaBoiTu;
+		sh.setUniform("uN", ve.tn->chung->nhieu);
+		sh.setUniform("uT", ve.t);
+		sh.setUniform("uM", ve.c.hien);
+		sh.setUniform("uTam", ve.Tam());
+		sh.setUniform("uDisk", sf::Glsl::Vec4(r0, r1, moDia, Rk));
+		sh.setUniform("uTuy", sf::Glsl::Vec3(op.lanh, op.tan, op.chieu));
+		sh.setUniform("uPass", nuaTruoc ? 1.0f : 0.0f);
+		sh.setUniform("uLod", ve.c.lodThap ? 1.0f : 0.0f);
+		const float rScale = 1.0f + 0.22f * op.tan;
+		const float padX = r1 * rScale + 18.0f;
+		const float padY = r1 * rScale * 0.22f + 56.0f;
+		ve.VeShader(sh, CONG_NHAN_ALPHA, std::max(2.0f, CX - padX), std::max(2.0f, ve.cy - padY), std::min(598.0f, CX + padX), std::min(598.0f, ve.cy + padY));
+		return true;
+	}
+
+	static void VeThienLoi(Ve& ve, float cuongDo, bool mauHuyet, bool phaLoTrang) {
+		if (cuongDo <= 0.01f) return;
+		const int tick = (int)floor(ve.t / 0.08f);
+		const int maxTia = ve.c.lodThap ? 1 : ((cuongDo > 0.65f) ? 4 : 3);
+		const sf::Color outerCol = phaLoTrang ? MAU_LANH[2] : P_QUANG;
+		const sf::Color midCol = phaLoTrang ? MAU_LANH[1] : (mauHuyet ? sf::Color(232, 95, 255) : sf::Color(215, 115, 255));
+		const sf::Color coreCol = phaLoTrang ? sf::Color(225, 248, 255) : sf::Color(255, 212, 255);
+		const int domChinh = phaLoTrang ? DOM_XANH : DOM_TIM;
+
+		auto veNhanh = [&](sf::Vector2f pStart, sf::Vector2f pEnd, double rngSeed, float segAl, float widthScale, bool veDom) {
+			sf::Vector2f pts[9];
+			pts[0] = pStart;
+			pts[8] = pEnd;
+			sf::Vector2f chord = pEnd - pStart;
+			float len = sqrt(chord.x * chord.x + chord.y * chord.y);
+			if (len < 6.0f) return;
+			sf::Vector2f perp(-chord.y / len, chord.x / len);
+			pts[4] = (pts[0] + pts[8]) * 0.5f + perp * ((Ngau(rngSeed + 1.1) - 0.5f) * len * 0.34f);
+			pts[2] = (pts[0] + pts[4]) * 0.5f + perp * ((Ngau(rngSeed + 2.3) - 0.5f) * len * 0.24f);
+			pts[6] = (pts[4] + pts[8]) * 0.5f + perp * ((Ngau(rngSeed + 3.7) - 0.5f) * len * 0.24f);
+			for (int s = 1; s < 8; s += 2) {
+				pts[s] = (pts[s - 1] + pts[s + 1]) * 0.5f + perp * ((Ngau(rngSeed + 5.1 + s * 1.9) - 0.5f) * len * 0.14f);
+			}
+			for (int s = 0; s < 8; s++) {
+				float edge = std::min(Mep(pts[s].x, pts[s].y), Mep(pts[s + 1].x, pts[s + 1].y));
+				float envEnd = sin((s + 0.5f) / 8.0f * PI);
+				float aSeg = segAl * edge * (0.45f + 0.55f * envEnd);
+				if (aSeg <= 0.01f) continue;
+				ThemDoan(ve.v, pts[s], pts[s + 1], 8.2f * widthScale, VoiA(outerCol, 0.28f * aSeg));
+				ThemDoan(ve.v, pts[s], pts[s + 1], 3.8f * widthScale, VoiA(midCol, 0.55f * aSeg));
+				ThemDoan(ve.v, pts[s], pts[s + 1], 1.4f * widthScale, VoiA(coreCol, 0.88f * aSeg));
+				if (veDom && (s == 2 || s == 5)) {
+					ve.ThemDom(domChinh, pts[s + 1], 14.0f * widthScale, 0.55f * aSeg);
+					ve.ThemDom(DOM_TRANG, pts[s + 1], 5.5f * widthScale, 0.65f * aSeg);
+				}
+			}
+			if (!ve.c.lodThap && widthScale > 0.8f && Ngau(rngSeed + 9.3) > 0.35f) {
+				// Fork a secondary tendril deeper into neighboring purple clouds
+				float forkAng = atan2(chord.y, chord.x) + (Ngau(rngSeed + 11.7) > 0.5f ? 0.65f : -0.65f);
+				float forkLen = len * (0.35f + 0.25f * Ngau(rngSeed + 13.1));
+				sf::Vector2f fp0 = pts[4];
+				sf::Vector2f fp1 = fp0 + sf::Vector2f(cos(forkAng) * forkLen, sin(forkAng) * forkLen * 0.86f);
+				sf::Vector2f fm = (fp0 + fp1) * 0.5f + sf::Vector2f(-sin(forkAng), cos(forkAng)) * ((Ngau(rngSeed + 15.9) - 0.5f) * forkLen * 0.35f);
+				float e0 = std::min({ Mep(fp0.x, fp0.y), Mep(fm.x, fm.y), Mep(fp1.x, fp1.y) });
+				float af = segAl * 0.65f * e0;
+				if (af > 0.01f) {
+					ThemDoan(ve.v, fp0, fm, 3.0f, VoiA(midCol, 0.45f * af));
+					ThemDoan(ve.v, fm, fp1, 2.2f, VoiA(midCol, 0.35f * af));
+					ThemDoan(ve.v, fp0, fm, 1.0f, VoiA(coreCol, 0.78f * af));
+					ThemDoan(ve.v, fm, fp1, 0.8f, VoiA(coreCol, 0.60f * af));
+				}
+			}
+		};
+
+		// Confine lightning arcs inside the purple nebula cloud annulus (r in [88..218] around ve.Tam())
+		for (int b = 0; b < maxTia; b++) {
+			float pulse = Ngau(tick * 17.3 + b * 11.7);
+			if (pulse < 0.40f) continue;
+			float al = cuongDo * (0.50f + 0.50f * pulse) * ve.c.hien;
+			float a0 = Ngau(tick * 3.1 + b * 19.1) * HAI_PI;
+			float arcSpan = (0.55f + Ngau(tick * 7.1 + b * 29.9) * 0.95f) * (Ngau(tick * 5.7 + b * 23.3) > 0.5f ? 1.0f : -1.0f);
+			float a1 = a0 + arcSpan;
+			float r0 = 96.0f + Ngau(tick * 9.3 + b * 31.7) * 112.0f;
+			float r1 = 92.0f + Ngau(tick * 11.9 + b * 37.1) * 120.0f;
+			sf::Vector2f p0(CX + cos(a0) * r0, ve.cy + sin(a0) * r0 * 0.82f);
+			sf::Vector2f p1(CX + cos(a1) * r1, ve.cy + sin(a1) * r1 * 0.82f);
+			veNhanh(p0, p1, tick * 41.3 + b * 17.9, al, 1.0f, true);
+		}
+		ve.XaCong();
+		ve.XaDom(CONG_NHAN_ALPHA);
+	}
+
+	static void VeSuongPhuHoa(Ve& ve, float mauChung, float qSong) {
+		if (ve.c.lodThap || ve.c.hai.daiSen <= 0.01f || !ve.tn || !ve.tn->coSuongHoa || !ve.tn->chung) return;
+		sf::Shader& sh = ve.tn->suongHoa;
+		sh.setUniform("uN", ve.tn->chung->nhieu);
+		sh.setUniform("uT", ve.t);
+		sh.setUniform("uM", Ss(0.0f, 0.6f, ve.c.hai.daiSen) * ve.c.hien);
+		sh.setUniform("uMau", mauChung);
+		sh.setUniform("uQSong", qSong);
+		ve.VeShader(sh, PHU_LEN_VAT, 12.0f, 380.0f, 588.0f, 600.0f);
+	}
+
 	// Trăng trắng -> trăng máu -> sụp vào tâm -> hố đen mở ra
 	static void VeHuyetThuc(Ve& ve, float p) {
 		const float hien = ve.c.hien;
@@ -1151,12 +1537,18 @@ namespace DoKiep {
 		float tim = e1 * (1.0f - e2) * 0.045f * pow(std::max(0.0f, sin(ve.t * (3.0f + e1 * 3.0f))), 10.0f); // Trăng máu đập như tim
 		float Rm = (R_TRANG + (R_DEN - R_TRANG) * e2 * e2) * (1.0f + tim), Rk = R_DEN * Ss(0.46f, 0.66f, p), aLens = Ss(0.62f, 0.82f, p);
 		TuyDia op;
-		float Rq = std::min(Rm * 1.62f, ve.cy - 3.0f); // Quầng không được chạm mép trên cửa sổ
-		ThemQuang(ve.v, tam, Rq, Rq * (1.0f - 0.5f * e3 / 1.62f), VoiA(PhaMau(B_QUANG, P_QUANG, e1), (0.24f + 0.14f * e1) * hien));
+		float cuongDoLoi = (p > 0.24f) ? Ss(0.24f, 0.65f, p) : ((hien < 0.99f && hien > 0.1f) ? (1.0f - hien) * 0.8f : 0.0f);
+		float flash = TinhFlashThienLoi(ve.t, cuongDoLoi);
+		VeThienKiepNen(ve, p, 0.0f, flash);
+		VeThienLoi(ve, cuongDoLoi, p < 0.7f, false);
+		float Rq = std::min(std::max(Rm * 1.62f, 155.0f), ve.cy + ve.dinhThem - 12.0f); // Quầng tròn hoàn toàn cho cả trăng lẫn hố đen
+		ThemQuangTron(ve.v, tam, Rq, VoiA(PhaMau(B_QUANG, P_QUANG, e1), (0.24f + 0.14f * e1) * hien));
 		ve.XaCong();
 		NguyetQuang(ve, 1.0f - Ss(0.04f, 0.22f, p), 1.0f);
-		ThemDia(ve, 92.0f, 290.0f, e3, Rk, op, false, false);
-		ve.XaCong();
+		if (Rk <= 0.5f || !VeDiaBoiTuShader(ve, 92.0f, 290.0f, e3, Rk, op, false)) {
+			ThemDia(ve, 92.0f, 290.0f, e3, Rk, op, false, false);
+			ve.XaCong();
+		}
 		if (e2 < 1.0f) {
 			VeAnhTrang(ve, ve.tn->trangTrang, Rm, hien);
 			if (e1 > 0.0f) VeTrangDo(ve, Rm, e1);
@@ -1171,17 +1563,20 @@ namespace DoKiep {
 		float u = (p - 0.6f) / 0.22f;
 		if (u > 0.0f && u < 1.0f) {
 			float a = 1.0f - u, r = 165.0f * (1.0f - u * 0.3f);
-			ThemQuang(ve.v, tam, r, r, VoiA(MAU_LENS[1], a * a * a));
+			ThemQuangTron(ve.v, tam, r, VoiA(MAU_LENS[1], a * a * a));
 			ve.XaCong();
 		}
 		VeLoiDen(ve, Rk, aLens);
-		ThemDia(ve, 92.0f, 290.0f, e3, Rk, op, true, false);
-		if (Rk > 0.5f) ThemDia(ve, 92.0f, 290.0f, e3, Rk, op, true, true);
-		ve.XaCong();
+		if (Rk <= 0.5f || !VeDiaBoiTuShader(ve, 92.0f, 290.0f, e3, Rk, op, true)) {
+			ThemDia(ve, 92.0f, 290.0f, e3, Rk, op, true, false);
+			if (Rk > 0.5f) ThemDia(ve, 92.0f, 290.0f, e3, Rk, op, true, true);
+			ve.XaCong();
+		}
 		SongXung(ve, p, 0.6f, 0.82f, P_QUANG);
 		CanhBay(ve, m, 1.0f);
 		RungHoa(ve, sin(PI * Ss(0.36f, 0.8f, p)), m, -1.0f);
 		DaiSen(ve, m);
+		VeSuongPhuHoa(ve, m, -1.0f);
 	}
 	// Hố đen nín lại, đảo chiều thành lỗ trắng, nhả hết ra rồi nguội thành trăng trắng
 	static void VeLoTrang(Ve& ve, float q) {
@@ -1193,17 +1588,23 @@ namespace DoKiep {
 		float co = lat ? 0.62f + 0.38f * Bat(bung) : 1.0f - 0.38f * nin * nin, Rk = R_DEN * (1.0f - 0.66f * nin * nin);
 		float Rt = lat ? R_DEN * Bat(bung) + (R_TRANG - R_DEN) * lon : 0.0f, day = lat ? (2.2f - 0.4f * van) + 18.9f * pow(1.0f - bung, 1.5f) : 0.0f;
 		float nhip = 0.5f + 0.5f * sin(ve.t * 5.0f);
+		float cuongDoLoi = (q < 0.45f) ? (1.0f - Ss(0.22f, 0.45f, q)) : 0.0f;
+		float flash = TinhFlashThienLoi(ve.t, cuongDoLoi);
+		VeThienKiepNen(ve, 1.0f, q, flash);
+		VeThienLoi(ve, cuongDoLoi, false, lat);
 		if (lat) {
-			float Rq = std::min(Rt * 1.62f + 70.0f * (1.0f - lon), ve.cy - 3.0f);
-			ThemQuang(ve.v, tam, Rq, Rq, VoiA(PhaMau(PhaMau(P_QUANG, MAU_LANH[1], bung), B_QUANG, lon), 0.24f + (0.34f + 0.06f * nhip) * (1.0f - lon)));
+			float Rq = std::min(Rt * 1.62f + 70.0f * (1.0f - lon), ve.cy + ve.dinhThem - 12.0f);
+			ThemQuangTron(ve.v, tam, Rq, VoiA(PhaMau(PhaMau(P_QUANG, MAU_LANH[1], bung), B_QUANG, lon), 0.24f + (0.34f + 0.06f * nhip) * (1.0f - lon)));
 		}
-		else ThemQuang(ve.v, tam, R_DEN * 1.62f, R_DEN * 1.12f, VoiA(P_QUANG, 0.38f + 0.2f * nin));
+		else ThemQuangTron(ve.v, tam, std::min(R_DEN * 2.15f, ve.cy + ve.dinhThem - 12.0f), VoiA(P_QUANG, 0.36f + 0.18f * nin));
 		ve.XaCong();
 		NguyetQuang(ve, Ss(0.84f, 0.92f, q), Ss(0.84f, 1.0f, q));
 		TuyDia op;
 		op.lanh = Ss(qL, 0.24f, q); op.tan = tanDia; op.chieu = lat ? -1.0f : 1.0f;
-		ThemDia(ve, 92.0f * co, 290.0f * co, 1.0f, lat ? 0.0f : Rk, op, false, false);
-		ve.XaCong();
+		if (!VeDiaBoiTuShader(ve, 92.0f * co, 290.0f * co, 1.0f, lat ? 0.0f : Rk, op, false)) {
+			ThemDia(ve, 92.0f * co, 290.0f * co, 1.0f, lat ? 0.0f : Rk, op, false, false);
+			ve.XaCong();
+		}
 		TiaSang(ve, Rt, Ss(0.2f, 0.32f, q) * (1.0f - Ss(0.58f, 0.76f, q)));
 		PhunCuc(ve, Rt, Ss(0.22f, 0.34f, q) * (1.0f - Ss(0.5f, 0.68f, q)));
 		if (lat) {
@@ -1211,8 +1612,15 @@ namespace DoKiep {
 			float u = (q - qL) / (0.3f - qL);
 			if (u > 0.0f && u < 1.0f) {
 				float a = (1.0f - u) * (1.0f - u);
-				Moc m[4] = { { 0.0f, VoiA(MAU_TRANG, a) }, { 0.3f, VoiA(sf::Color(235, 245, 255), a * 0.55f) }, { 0.6f, VoiA(sf::Color(190, 215, 255), a * 0.14f) }, { 1.0f, VoiA(sf::Color(190, 215, 255), 0.0f) } };
-				ThemQuangNac(ve.v, tam, 0.0f, 250.0f, 0.62f, m, 4);
+				float Rno = std::min(218.0f, ve.cy + ve.dinhThem - 12.0f);
+				Moc m[5] = {
+					{ 0.0f, VoiA(MAU_TRANG, a) },
+					{ 0.26f, VoiA(sf::Color(235, 245, 255), a * 0.58f) },
+					{ 0.54f, VoiA(sf::Color(190, 215, 255), a * 0.20f) },
+					{ 0.80f, VoiA(sf::Color(190, 215, 255), a * 0.05f) },
+					{ 1.0f, VoiA(sf::Color(190, 215, 255), 0.0f) }
+				};
+				ThemQuangNac(ve.v, tam, 0.0f, Rno, 1.0f, m, 5);
 				ve.XaCong();
 			}
 			VeLoiTrang(ve, Rt, day, van, 1.0f - lon);
@@ -1221,24 +1629,30 @@ namespace DoKiep {
 			HutVao(ve, Ss(0.0f, 0.06f, q), Rk);
 			VeLoiDen(ve, Rk, 1.0f);
 		}
-		ThemDia(ve, 92.0f * co, 290.0f * co, 1.0f, lat ? 0.0f : Rk, op, true, false);
-		if (!lat) ThemDia(ve, 92.0f * co, 290.0f * co, 1.0f, Rk, op, true, true);
-		ve.XaCong();
+		if (!VeDiaBoiTuShader(ve, 92.0f * co, 290.0f * co, 1.0f, lat ? 0.0f : Rk, op, true)) {
+			ThemDia(ve, 92.0f * co, 290.0f * co, 1.0f, lat ? 0.0f : Rk, op, true, false);
+			if (!lat) ThemDia(ve, 92.0f * co, 290.0f * co, 1.0f, Rk, op, true, true);
+			ve.XaCong();
+		}
 		SongXung(ve, q, qL, qL + 0.24f, MAU_LANH[1]);
 		CanhPhun(ve, Ss(0.2f, 0.3f, q) * (1.0f - Ss(0.6f, 0.78f, q)));
 		if (q < 0.3f) CanhBay(ve, 1.0f, 1.0f - Ss(qL, 0.22f, q));
 		else CanhBay(ve, 0.0f, Ss(0.72f, 0.98f, q));
 		RungHoa(ve, gio, 0.0f, q);
 		DaiSen(ve, mSen);
+		VeSuongPhuHoa(ve, 0.0f, q);
 	}
 }
 static void VeCanhDoKiep(sf::RenderTarget& dich, const CanhDoKiep& canh) {
-	static DoKiep::Dem dem; // Dùng lại để khỏi cấp phát mỗi khung
+	static DoKiep::Dem dem, demDom; // Dùng lại để khỏi cấp phát mỗi khung
+	dem.clear();
+	demDom.clear();
 	sf::RenderStates thuong;
 	thuong.transform.translate(canh.tamX - 300.0f * canh.tiLe, canh.dayY - 600.0f * canh.tiLe).scale(canh.tiLe, canh.tiLe);
 	sf::RenderStates cong = thuong;
 	cong.blendMode = sf::BlendAdd;
-	DoKiep::Ve ve{ dich, thuong, cong, dem, canh, DoKiep::LayTaiNguyen(), canh.t, 172.0f - canh.lechTam };
+	const float dinhThem = std::max(0.0f, canh.dayY / std::max(0.01f, canh.tiLe) - 600.0f);
+	DoKiep::Ve ve{ dich, thuong, cong, dem, demDom, canh, DoKiep::LayTaiNguyen(), canh.t, 172.0f - canh.lechTam, dinhThem };
 	if (canh.hai.dangHoanNguyen) DoKiep::VeLoTrang(ve, canh.hai.q);
 	else DoKiep::VeHuyetThuc(ve, canh.hai.p);
 }
@@ -1266,27 +1680,6 @@ struct ThamSoCanhCao {
 
 namespace CanhCao {
 	using namespace DoKiep;
-	static const sf::BlendMode TRON_NHAN_ALPHA(sf::BlendMode::One, sf::BlendMode::OneMinusSrcAlpha);
-	static const sf::BlendMode CONG_NHAN_ALPHA(sf::BlendMode::One, sf::BlendMode::One);
-	// Chỉ phủ lên chỗ đã có hình: sương trên nền trống sẽ thành đốm, còn trên vật thì mịn
-	static const sf::BlendMode PHU_LEN_VAT(sf::BlendMode::DstAlpha, sf::BlendMode::OneMinusSrcAlpha, sf::BlendMode::Add, sf::BlendMode::Zero, sf::BlendMode::One, sf::BlendMode::Add);
-
-	static const char* NGUON_CHUNG = R"GLSL(
-uniform sampler2D uN, uX;
-uniform float uT, uM, uA, uH;
-#define P (gl_TexCoord[0].xy)
-#define TAU 6.2831853
-#define ss smoothstep
-#define OVER(c,al) {float k_=clamp(al,0.,1.);mau=mau*(1.-k_)+(c)*k_;anpha=anpha+(1.-anpha)*k_;}
-const mat2 M2=mat2(1.6,1.2,-1.2,1.6);
-float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return texture2D(uN,(i+f+.5)/256.).r;}
-float fbm(vec2 p){float s=0.,a=.5;for(int i=0;i<5;i++){s+=a*vn(p);p=M2*p+vec2(3.1,1.7);a*=.5;}return s*1.032;}
-float fbm3(vec2 p){float s=0.,a=.5;for(int i=0;i<3;i++){s+=a*vn(p);p=M2*p+vec2(3.1,1.7);a*=.5;}return s*1.143;}
-float rid(vec2 p){float s=0.,a=.5;for(int i=0;i<4;i++){s+=a*(1.-abs(2.*vn(p)-1.));p=M2*p+vec2(3.1,1.7);a*=.5;}return s*1.067;}
-float n1(float x){float i=floor(x),f=x-i;return mix(texture2D(uN,vec2((mod(i,256.)+.5)/256.,.369140625)).g,texture2D(uN,vec2((mod(i+1.,256.)+.5)/256.,.369140625)).g,f);}
-float mepKhung(){return ss(0.,36.,min(min(P.x,600.-P.x),P.y));}
-float sq(float x){return x*x;}
-)GLSL";
 
 	// Vết rách: hai mép dùng chung một đường răng cưa nên khớp nhau như vải bị xé, cháy không đều, mây quanh khe sáng lên từ trong.
 	static const char* NGUON_RACH = R"GLSL(
@@ -1503,13 +1896,11 @@ gl_FragColor=vec4(mau,anpha)*uM;}
 		{ 311.00f, 184.20f, 27.10f, 2.53f, 2.12f, 0.78f, 0 }, { 175.00f, 186.90f, 10.70f, 2.78f, 3.91f, 0.91f, 0 }, { 108.00f, 177.70f, 28.00f, -0.51f, 2.09f, 1.48f, 1 }, { 456.00f, 181.40f, 41.00f, -2.28f, 3.21f, 1.03f, 0 },
 		{ 199.00f, 186.40f, 10.00f, 3.63f, 2.84f, 1.07f, 0 }, { 387.00f, 220.70f, 57.10f, 0.72f, 5.35f, 0.78f, 1 }
 	};
-	enum { DOM_TIM, DOM_XANH, DOM_TRANG, DOM_VANG, DOM_DEN, SO_DOM };
-	static const int O_DOM = 64;
-
 	struct TaiNguyen {
 		sf::Shader rach, hon, an, suong;
 		bool coRach = false, coHon = false, coAn = false, coSuong = false, coDao = false, coMay = false;
-		sf::Texture nhieu, dom, dao, may[4], chu, bong;
+		const AnhSangChung* chung = nullptr;
+		sf::Texture dao, may[4], chu, bong;
 		std::vector<Manh> manh;
 		std::vector<Tan> tan;
 		std::vector<Hon> hon7;
@@ -1533,6 +1924,7 @@ gl_FragColor=vec4(mau,anpha)*uM;}
 		static TaiNguyen* tn = nullptr; // Cố ý không huỷ, cùng lý do với LayManChe
 		if (tn) return tn;
 		tn = new TaiNguyen();
+		tn->chung = LayAnhSangChung();
 		if (sf::Shader::isAvailable()) {
 			const string chung = NGUON_CHUNG;
 			tn->coRach = tn->rach.loadFromMemory(chung + NGUON_RACH, sf::Shader::Fragment);
@@ -1540,14 +1932,7 @@ gl_FragColor=vec4(mau,anpha)*uM;}
 			tn->coAn = tn->an.loadFromMemory(chung + NGUON_AN, sf::Shader::Fragment);
 			tn->coSuong = tn->suong.loadFromMemory(chung + NGUON_SUONG, sf::Shader::Fragment);
 		}
-		// Nhiễu: cùng dãy số với hình mẫu để ra đúng hình đã duyệt
-		std::vector<sf::Uint8> nb(256 * 256 * 4);
-		sf::Uint32 hat = 1234567u;
-		for (size_t i = 0; i < nb.size(); i++) { hat = hat * 1664525u + 1013904223u; nb[i] = (sf::Uint8)(hat >> 24); }
-		tn->nhieu.create(256, 256);
-		tn->nhieu.update(nb.data());
-		tn->nhieu.setSmooth(true);
-		tn->nhieu.setRepeated(true);
+		const std::vector<sf::Uint8>& nb = tn->chung->nb;
 		auto n1 = [&](float x) { // Giống hàm n1 trong shader: kênh g của hàng 94, nội suy thẳng
 			float i = floor(x), f = x - i;
 			auto dien = [&](int c) { return nb[(94 * 256 + (c & 255)) * 4 + 1] / 255.0f; };
@@ -1569,19 +1954,6 @@ gl_FragColor=vec4(mau,anpha)*uM;}
 		}
 		tn->jagPhai = jag(0.97f);
 		tn->jagTrai = jag(-0.97f);
-		// Đốm sáng mềm, đã nhân alpha
-		const sf::Color TAM[SO_DOM] = { sf::Color(255, 235, 255), sf::Color(190, 250, 255), sf::Color(255, 255, 255), sf::Color(255, 245, 200), sf::Color(255, 225, 150) };
-		const sf::Color VIEN[SO_DOM] = { sf::Color(200, 80, 255), sf::Color(80, 215, 255), sf::Color(205, 250, 255), sf::Color(255, 200, 90), sf::Color(255, 170, 60) };
-		sf::Image anhDom; anhDom.create(O_DOM * SO_DOM, O_DOM, sf::Color(0, 0, 0, 0));
-		for (int o = 0; o < SO_DOM; o++) for (int y = 0; y < O_DOM; y++) for (int x = 0; x < O_DOM; x++) {
-			float dx = x + 0.5f - O_DOM / 2.0f, dy = y + 0.5f - O_DOM / 2.0f, k = sqrt(dx * dx + dy * dy) / (O_DOM / 2.0f);
-			if (k >= 1.0f) continue;
-			float a = k < 0.35f ? 1.0f - 0.45f * (k / 0.35f) : 0.55f * (1.0f - (k - 0.35f) / 0.65f);
-			sf::Color c = k < 0.35f ? PhaMau(TAM[o], VIEN[o], k / 0.35f) : VIEN[o];
-			anhDom.setPixel(o * O_DOM + x, y, sf::Color((sf::Uint8)(c.r * a), (sf::Uint8)(c.g * a), (sf::Uint8)(c.b * a), (sf::Uint8)(255.0f * a)));
-		}
-		tn->dom.loadFromImage(anhDom);
-		tn->dom.setSmooth(true);
 		tn->coDao = NapAnh(tn->dao, "dao_bay.png");
 		const char* tenMay[4] = { "may_0.png", "may_1.png", "may_2.png", "may_3.png" };
 		tn->coMay = true;
@@ -1606,21 +1978,10 @@ gl_FragColor=vec4(mau,anpha)*uM;}
 		Dem& vDom;
 		// Hình chữ nhật trong khung mẫu, texCoords chính là toạ độ khung mẫu
 		void VeShader(sf::Shader& sh, const sf::BlendMode& tron, float x0 = 0.0f, float y0 = 0.0f, float x1 = 600.0f, float y1 = 600.0f) {
-			x0 = std::max(0.0f, x0); y0 = std::max(0.0f, y0); x1 = std::min(600.0f, x1); y1 = std::min(600.0f, y1);
-			if (x1 <= x0 || y1 <= y0) return;
-			sf::Vertex q[4] = { sf::Vertex(sf::Vector2f(x0, y0), sf::Color::White, sf::Vector2f(x0, y0)), sf::Vertex(sf::Vector2f(x1, y0), sf::Color::White, sf::Vector2f(x1, y0)), sf::Vertex(sf::Vector2f(x1, y1), sf::Color::White, sf::Vector2f(x1, y1)), sf::Vertex(sf::Vector2f(x0, y1), sf::Color::White, sf::Vector2f(x0, y1)) };
-			sf::RenderStates st = goc;
-			st.shader = &sh;
-			st.blendMode = tron;
-			dich.draw(q, 4, sf::TriangleFan, st);
+			VeQuadShader(dich, goc, sh, tron, x0, y0, x1, y1);
 		}
 		void XaDom(const sf::BlendMode& tron) {
-			if (vDom.empty()) return;
-			sf::RenderStates st = goc;
-			st.texture = &tn->dom;
-			st.blendMode = tron;
-			dich.draw(vDom.data(), vDom.size(), sf::Triangles, st);
-			vDom.clear();
+			XaDomTuDem(dich, goc, tn->chung->dom, vDom, tron);
 		}
 		void Xa(const sf::BlendMode& tron) {
 			if (v.empty()) return;
@@ -1630,14 +1991,7 @@ gl_FragColor=vec4(mau,anpha)*uM;}
 			v.clear();
 		}
 		void ThemDom(int o, sf::Vector2f p, float r, float al) {
-			al = std::min(1.0f, al) * Mep(p.x, p.y);
-			if (al <= 0.0f) return;
-			sf::Uint8 a = (sf::Uint8)(255.0f * al);
-			sf::Color c(a, a, a, a);
-			float u0 = (float)o * O_DOM, u1 = u0 + O_DOM;
-			sf::Vertex d0(p + sf::Vector2f(-r, -r), c, sf::Vector2f(u0, 0.0f)), d1(p + sf::Vector2f(r, -r), c, sf::Vector2f(u1, 0.0f)), d2(p + sf::Vector2f(r, r), c, sf::Vector2f(u1, (float)O_DOM)), d3(p + sf::Vector2f(-r, r), c, sf::Vector2f(u0, (float)O_DOM));
-			vDom.push_back(d0); vDom.push_back(d1); vDom.push_back(d2);
-			vDom.push_back(d0); vDom.push_back(d2); vDom.push_back(d3);
+			ThemDomVaoDem(vDom, o, p, r, al * Mep(p.x, p.y));
 		}
 		// Đuôi hồn: giữa đậm, hai mép tan, thu nhỏ dần về cuối
 		void ThemDuoi(const sf::Vector2f* ds, int n, float r, float al, sf::Color mau) {
@@ -1685,7 +2039,7 @@ gl_FragColor=vec4(mau,anpha)*uM;}
 		if (tn->coRach) {
 			// Ngoài khoảng này lòng khe, mây và vết nứt đều đã tan hết, lúc đi đỡ phải chạy shader cả khung
 			const float xa = 1.2f * W, doc = (9.0f + 27.0f * m) + H * 1.3f + (12.0f + 123.0f * m) + (14.0f + 46.0f * m) * 1.2f, hx = xa * cs + doc * std::abs(sn), hy = xa * std::abs(sn) + doc * cs;
-			tn->rach.setUniform("uN", tn->nhieu);
+			tn->rach.setUniform("uN", tn->chung->nhieu);
 			tn->rach.setUniform("uT", t);
 			tn->rach.setUniform("uM", m);
 			const float bienJag = 9.0f + 27.0f * m, moKhe = H * (1.0f + 0.03f * sin(t * 0.9f) * m), L0 = 14.0f + 46.0f * m;
@@ -1733,7 +2087,7 @@ gl_FragColor=vec4(mau,anpha)*uM;}
 		const float ph = fmod(fmod(t - 5.0f, 12.0f) + 12.0f, 12.0f) / 5.0f, hien = ph < 1.0f ? Ss(0.0f, 0.3f, ph) * (1.0f - Ss(0.62f, 1.0f, ph)) * Ss(0.5f, 1.0f, m) : 0.0f;
 		const float di = 1.0f - Ss(0.0f, 0.5f, m);
 		if (tn->coHon) {
-			tn->hon.setUniform("uN", tn->nhieu);
+			tn->hon.setUniform("uN", tn->chung->nhieu);
 			tn->hon.setUniform("uX", tn->bong);
 			tn->hon.setUniform("uT", t);
 			tn->hon.setUniform("uM", m);
@@ -1787,13 +2141,13 @@ gl_FragColor=vec4(mau,anpha)*uM;}
 			l.VeMay(i, 300.0f + (SAU[i].x - 300.0f) * u + sin(t * 0.1f + i * 1.7f) * 10.0f, 285.0f + (SAU[i].y - 285.0f) * u, SAU[i].s * (0.25f + 0.75f * u), u);
 		}
 		if (tn->coSuong) {
-			tn->suong.setUniform("uN", tn->nhieu);
+			tn->suong.setUniform("uN", tn->chung->nhieu);
 			tn->suong.setUniform("uT", t);
 			tn->suong.setUniform("uM", aD);
 		}
 		if (aD > 0.0f && tn->coSuong) { tn->suong.setUniform("uA", 1.0f); l.VeShader(tn->suong, TRON_NHAN_ALPHA, 50.0f, 35.0f, 550.0f, 225.0f); }
 		if (tn->coAn) {
-			tn->an.setUniform("uN", tn->nhieu);
+			tn->an.setUniform("uN", tn->chung->nhieu);
 			tn->an.setUniform("uX", tn->chu);
 			tn->an.setUniform("uT", t);
 			tn->an.setUniform("uM", aV);
@@ -2578,6 +2932,13 @@ BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
 }
 void UpdateEnvironment(GlobalEnvironment& env, const vector<HWND>& ignoreHwnds) {
 	env.monitors.clear(); EnumDisplayMonitors(NULL, NULL, MonitorEnumProc, (LPARAM)&env);
+	if (env.monitors.empty()) {
+		HMONITOR hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+		MONITORINFO mi = { sizeof(MONITORINFO) };
+		if (hMon && GetMonitorInfoA(hMon, &mi)) {
+			env.monitors.push_back({ mi.rcMonitor, mi.rcWork, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0 });
+		}
+	}
 	env.vLeft = (int)GetSystemMetrics(SM_XVIRTUALSCREEN); env.vTop = (int)GetSystemMetrics(SM_YVIRTUALSCREEN);
 	env.vRight = env.vLeft + (int)GetSystemMetrics(SM_CXVIRTUALSCREEN); env.vBottom = env.vTop + (int)GetSystemMetrics(SM_CYVIRTUALSCREEN);
 	env.windows.clear(); EnumWindows(EnumWindowsProc, (LPARAM)&env);
@@ -2594,8 +2955,19 @@ void UpdateEnvironment(GlobalEnvironment& env, const vector<HWND>& ignoreHwnds) 
 		env.focus.canTapTrung = LaViecCanTapTrung(fg, env.focus.rect, env);
 	}
 }
-static RECT TimWorkRectGanNhat(const GlobalEnvironment& env, float fx, float fy) {
+static RECT TimWorkRectGanNhat(const GlobalEnvironment& env, float fx, float fy, HWND fallbackHwnd = NULL) {
 	if (env.monitors.empty()) {
+		HMONITOR hMon = fallbackHwnd
+			? MonitorFromWindow(fallbackHwnd, MONITOR_DEFAULTTONEAREST)
+			: MonitorFromPoint(POINT{ (LONG)fx, (LONG)fy }, MONITOR_DEFAULTTONEAREST);
+		MONITORINFO mi = { sizeof(MONITORINFO) };
+		if (hMon && GetMonitorInfoA(hMon, &mi) && mi.rcWork.bottom > mi.rcWork.top + 100) {
+			return mi.rcWork;
+		}
+		RECT sysWork = { 0, 0, 0, 0 };
+		if (SystemParametersInfoA(SPI_GETWORKAREA, 0, &sysWork, 0) && sysWork.bottom > sysWork.top + 100) {
+			return sysWork;
+		}
 		return RECT{ env.vLeft, env.vTop, env.vRight, env.vBottom };
 	}
 	for (const auto& m : env.monitors) {
@@ -6024,6 +6396,7 @@ struct ThamSoBoCucUI {
 	float thuanDiLechMax = 0.0f; // Độ lệch ngang xa nhất của tàn ảnh thuấn di
 	bool coKhinhThan = false;
 	bool coSongDat = false;
+	bool coTranTuLinh = false;
 	float fusionWindowScale = 1.0f;
 	float auraHeightOffset = 220.0f;
 	float dangleOffsetY = 36.0f;
@@ -6072,7 +6445,7 @@ static VungTuTien TinhVungTuTien(const ThamSoBoCucUI& p) {
 	}
 	if (renderRealm >= 6) {
 		const float lech = std::max(0.0f, safeAuraOffset - 220.0f);
-		const float sceneTop = -(585.0f + lech) * s;
+		const float sceneTop = -(684.0f + lech) * s;
 		const float barTop = shimejiRelY - (safeAuraOffset + 356.0f) * s;
 		v.dinhRelY = std::min(sceneTop, barTop);
 		v.nuaRong = 264.0f * s;
@@ -6169,6 +6542,10 @@ static KetQuaBoCucUI TinhBoCucBongBong(const ThamSoBoCucUI& p) {
 	}
 	if (p.coSongDat) {
 		baseW = std::max(baseW, (int)(480 * s));
+	}
+	if (p.coTranTuLinh) {
+		baseW = std::max(baseW, (int)(540 * s));
+		baseH = std::max(baseH, (int)(360 * s));
 	}
 
 	const VungTuTien vung = TinhVungTuTien(p);
@@ -6686,6 +7063,30 @@ static const sf::Image& GetCachedAppIcon() {
 	return icon;
 }
 
+enum SwarmMode {
+	SWARM_NONE = 0,
+	SWARM_MODE_FOLLOW,       // 101: Follow in line
+	SWARM_MODE_GATHER,       // 102: Gather at center
+	SWARM_MODE_FORMATION,    // 104: Cultivation formation ring
+	SWARM_MODE_CATCH_BALL,   // 105: Catching glowing spirit orb / mochi
+	SWARM_MODE_SWORD_PARADE, // 106: V-formation sword flight parade
+	SWARM_MODE_CHORUS,       // 107: Taskbar chorus dance
+	SWARM_MODE_PATROL        // 108: Window top & monitor corner patrol
+};
+
+struct SwarmBall {
+	bool active = false;
+	float x = 0.0f, y = 0.0f;
+	float vx = 0.0f, vy = 0.0f;
+	int holderIdx = 0;
+	int receiverIdx = 1;
+	int drawOwnerIdx = 0;
+	float timer = 0.0f;
+	int throwCount = 0;
+};
+static SwarmBall g_swarmBall;
+static std::vector<sf::Vector2f> g_swarmFormationPeers;
+
 class Shimeji {
 public:
 	std::unique_ptr<sf::RenderWindow> window; HWND hwnd;
@@ -6746,7 +7147,9 @@ public:
 	int voiceOldCursor = 0;
 	vector<string> actionQueue;
 	int appToLaunch = 0; bool isFetchingOut = false; int fetchPhase = 0; float animProgress = 0.0f; float fetchTargetX = 0.0f;
-	float swarmTargetX = 0.0f; Shimeji* leader = nullptr; float sizeMultiplier = 1.0f; float fusionWindowScale = 1.0f; bool readyToDie = false; float magicAuraAngle = 0.0f;
+	float swarmTargetX = 0.0f; float swarmTargetY = 0.0f; float swarmChorusBaseY = 0.0f;
+	SwarmMode swarmMode = SWARM_NONE; int swarmSlotIndex = 0; int swarmTotalCount = 1;
+	Shimeji* leader = nullptr; float sizeMultiplier = 1.0f; float fusionWindowScale = 1.0f; bool readyToDie = false; float magicAuraAngle = 0.0f;
 	bool isFrozen = false; string dynamicAppToLaunch = "";
 	ActionState state; int currentFrame; float rotation, targetRotation, scaleX;
 	bool isDragging, hasSpawned, aiMovingRight, needsPopLanding, needsRedraw, prevShowFrame;
@@ -6760,10 +7163,14 @@ public:
 	KetQuaBoCucUI lastLayout;
 	bool hasCachedLayout = false;
 	ActionState lastRenderedState = FALLING;
+	int lastRenderedRawFrame = -1;
 	float lastRenderedScaleX = 1.0f, lastRenderedRotation = 0.0f, lastRenderedSize = 1.0f;
 	int lastRenderedCanhGioi = 0;
 	bool lastRenderedCultivating = false, lastRenderedBreakingThrough = false, lastRenderedNguKiem = false;
-	bool lastRenderedActiveUI = false, lastRenderedCoCanhTuTien = false;
+	bool lastRenderedActiveUI = false, lastRenderedCoCanhTuTien = false, lastRenderedShowFrame = false;
+	float debugFallingInitY = 0.0f;
+	int debugFallingTicks = 0;
+	bool debugFallingChecked = false;
 
 	Shimeji(float startX, float startY, const sf::Font& font) : footX(startX), footY(startY), velX(0), velY(0), state(FALLING), currentFrame(0), rotation(0), targetRotation(0), scaleX(1.0f), isDragging(false), hasSpawned(false), aiTimer(0.0f), timeToChange(150.0f), aiMovingRight(GetRandomInt(0, 1) == 0), sittingDurationCounter(0.0f), timeToStandUp(300.0f), isSittingAction(false), sittingDirection(1), dangleState(DS_START), nextBlinkTime(1.0f), kickLoopsTarget(0), kickCurrentLoop(0), kickFrameStep(0), climbWallIsLeft(true), climbWallX(0), climbMinY(0), climbMaxY(0), climbDirY(-1), climbedWindow(NULL), climbState(CS_START), climbRestDuration(0), climbSequenceStep(0), climbCyclesTarget(1), climbCyclesCurrent(0), climbTargetY(0), flyStartY(0), flyStartX(0), needsPopLanding(false), needsRedraw(true), lastWinX(INT_MIN), lastWinY(INT_MIN), topmostTimer(0.f), lastRenderedFrameIndex(-1), prevShowFrame(false), currentWinWidth(Config::NORM_W), currentWinHeight(Config::NORM_H) {
 		lastBounds.vLeft = (int)GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -6787,9 +7194,9 @@ public:
 		SetClassLongPtr(hwnd, GCL_STYLE, GetClassLongPtr(hwnd, GCL_STYLE) & ~(CS_HREDRAW | CS_VREDRAW));
 		// ------------------------------------------------------------
 
-		SetWindowLongPtr(hwnd, GWL_EXSTYLE, GetWindowLongPtr(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED | WS_EX_TOOLWINDOW);
+		SetWindowLongPtr(hwnd, GWL_EXSTYLE, (GetWindowLongPtr(hwnd, GWL_EXSTYLE) & ~WS_EX_TRANSPARENT) | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST);
 		SetLayeredWindowAttributes(hwnd, RGB(1, 1, 1), 0, LWA_COLORKEY);
-		SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+		SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 		sizeMultiplier = Config::BASE_SIZE;
 		lastRenderedSize = sizeMultiplier;
 		bubble = std::make_unique<SpeechBubble>(font);
@@ -7014,6 +7421,7 @@ public:
 		}
 		p.coKhinhThan = (state == FALLING && DuocKhinhThan());
 		p.coSongDat = (songDat > 0.0f);
+		p.coTranTuLinh = (swarmMode == SWARM_MODE_FORMATION && swarmSlotIndex == 0);
 		p.fusionWindowScale = fusionWindowScale;
 		p.auraHeightOffset = auraHeightOffset;
 		p.dangleOffsetY = (float)Config::DANGLE_OFFSET_Y;
@@ -7074,7 +7482,12 @@ public:
 
 	void SetState(ActionState newState, const GlobalEnvironment* env = nullptr) {
 		if (env) lastBounds = { env->vLeft, env->vTop, env->vRight, env->vBottom };
-		state = newState; nguKiem = false; currentFrame = 0; sittingDurationCounter = 0.0f; aiTimer = 0.0f; animClock.restart(); isSittingAction = false; sittingDirection = 1; dangleState = DS_START; dangleTimerClock.restart(); nextBlinkTime = 1.0f + (float)(GetRandomInt(0, 150)) / 100.0f; kickFrameStep = 0;
+		if (newState == DRAGGED || newState == TELEPORT_OUT || newState == TELEPORT_IN || newState == FETCHING
+			|| newState == MERGE_LEADER || newState == MERGE_CLONE_WALK || newState == MERGE_CLONE_FLY) {
+			swarmMode = SWARM_NONE;
+			leader = nullptr;
+		}
+		state = newState; nguKiem = (swarmMode == SWARM_MODE_SWORD_PARADE); currentFrame = 0; sittingDurationCounter = 0.0f; aiTimer = 0.0f; animClock.restart(); isSittingAction = false; sittingDirection = 1; dangleState = DS_START; dangleTimerClock.restart(); nextBlinkTime = 1.0f + (float)(GetRandomInt(0, 150)) / 100.0f; kickFrameStep = 0;
 		needsRedraw = true;
 		UpdateLayout();
 		switch (newState) {
@@ -7511,7 +7924,19 @@ public:
 					AppendMenuW(hM, MF_POPUP, (UINT_PTR)hSizeMenu, L"Doi Kich Thuoc (Resize)...");
 					// ------------------------------------------
 					AppendMenuW(hM, MF_SEPARATOR, 0, NULL);
-					if (count > 1) { AppendMenuW(hM, MF_STRING, 103, L"HOP NHAT (FUSION!)"); AppendMenuW(hM, MF_STRING, 101, L"Rong ran len may"); AppendMenuW(hM, MF_STRING, 102, L"Tiec tra chieu"); }
+					if (count > 1) {
+						HMENU hSwarmMenu = CreatePopupMenu();
+						AppendMenuW(hSwarmMenu, MF_STRING, 1101, L"Noi duoi dao choi");
+						AppendMenuW(hSwarmMenu, MF_STRING, 1102, L"Tu hop trung tam");
+						AppendMenuW(hSwarmMenu, MF_STRING, 1104, L"Ket Tran Tu Linh");
+						AppendMenuW(hSwarmMenu, MF_STRING, 1105, L"Tung hung Linh Cau");
+						AppendMenuW(hSwarmMenu, MF_STRING, 1106, L"Ngu Kiem Tuan Du");
+						AppendMenuW(hSwarmMenu, MF_STRING, 1107, L"Dong ca tren Taskbar");
+						AppendMenuW(hSwarmMenu, MF_STRING, 1108, L"Chia doi Tuan tra cua so");
+						AppendMenuW(hSwarmMenu, MF_SEPARATOR, 0, NULL);
+						AppendMenuW(hSwarmMenu, MF_STRING, 1103, L"HOP NHAT (FUSION!)");
+						AppendMenuW(hM, MF_POPUP, (UINT_PTR)hSwarmMenu, L"Hoat dong tap the...");
+					}
 					AppendMenuW(hM, MF_SEPARATOR, 0, NULL);
 
 					if (count < Config::MAX_CLONES)AppendMenuW(hM, MF_STRING, 1, L"Clone"); else AppendMenuW(hM, MF_GRAYED, 1, L"Limit Reached");
@@ -7808,7 +8233,10 @@ public:
 					if (sel == 7002) { Config::BASE_SIZE = 1.0f; g_triggerSizeUpdate.store(true); SaveConfig(); return; }
 					if (sel == 7003) { Config::BASE_SIZE = 2.0f; g_triggerSizeUpdate.store(true); SaveConfig(); return; }
 					if (sel == 7004) { Config::BASE_SIZE = 3.0f; g_triggerSizeUpdate.store(true); SaveConfig(); return; }
-					if (sel == 4) { globalCmd = 4; return; }if (sel == 101) { globalCmd = 101; return; }if (sel == 102) { globalCmd = 102; return; }if (sel == 103) { globalCmd = 103; return; }if (sel == 108) { globalCmd = 5; return; }
+					if (sel == 4) { globalCmd = 4; return; }
+					if (sel == 101 || sel == 102 || sel == 103) { globalCmd = sel; return; }
+					if (sel >= 1101 && sel <= 1108) { globalCmd = sel - 1000; return; }
+					if (sel == 108) { globalCmd = 5; return; }
 					if (sel == 301) { if (Config::MAX_CLONES == 1)Config::MAX_CLONES = 3; else if (Config::MAX_CLONES == 3)Config::MAX_CLONES = 5; else if (Config::MAX_CLONES == 5)Config::MAX_CLONES = 10; else Config::MAX_CLONES = 1; if (Config::SHOW_DEBUG_LOG)cout << "[SYS] Max Clones: " << Config::MAX_CLONES << endl; return; }
 					if (sel == 302) { ToggleDebugConsole(); return; }if (sel == 401 && g_organizer) {
 						bubble->show(g_organizer->PrintTree(), 30.0f);
@@ -7838,8 +8266,19 @@ public:
 	// SỬA DÒNG NÀY: Thêm int& globalCmd vào cuối cùng
 	void UpdatePhysics(const GlobalEnvironment& env, float dt_factor, std::unique_ptr<Shimeji>& babyOut, const sf::Font& font, int& globalCmd) {
 		lastBounds = { env.vLeft, env.vTop, env.vRight, env.vBottom };
-		RECT workRect = TimWorkRectGanNhat(env, footX, footY);
+		RECT workRect = TimWorkRectGanNhat(env, footX, footY, hwnd);
+		if (workRect.bottom <= workRect.top + 100) {
+			RECT sysWork = { 0, 0, 0, 0 };
+			if (SystemParametersInfoA(SPI_GETWORKAREA, 0, &sysWork, 0) && sysWork.bottom > sysWork.top + 100) {
+				workRect = sysWork;
+			}
+		}
 		float sMinX = (float)workRect.left; float sMaxX = (float)workRect.right; float sMinY = (float)workRect.top; float sMaxY = (float)workRect.bottom;
+		if (sMaxY <= sMinY + 100.0f) {
+			char diagBuf[256];
+			snprintf(diagBuf, sizeof(diagBuf), "[YUYUKO-DIAG] Invalid workRect: sMinY=%.1f sMaxY=%.1f\n", sMinY, sMaxY);
+			OutputDebugStringA(diagBuf);
+		}
 		topmostTimer += dt_factor;
 		if (topmostTimer > 240.0f) {
 			SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -8631,6 +9070,76 @@ public:
 			else if (state == MERGE_LEADER) { velX = 0; velY = 0; targetRotation = 0; magicAuraAngle += dt_factor * 2.0f; needsRedraw = true; }
 			else if (state == MERGE_CLONE_WALK) { targetRotation = 0; velY = 0; if (leader != nullptr) { float dist = leader->footX - footX; if (abs(dist) > 80.0f) { velX = (dist > 0) ? 6.0f : -6.0f; aiMovingRight = (velX > 0); footX += velX * dt_factor; } else SetState(MERGE_CLONE_FLY); } else SetState(FALLING); }
 			else if (state == MERGE_CLONE_FLY) { if (leader != nullptr) { float dx = leader->footX - footX; float dy = (leader->footY - 60.0f * leader->sizeMultiplier) - footY; velX = dx * 0.1f * dt_factor; velY = dy * 0.1f * dt_factor; footX += velX; footY += velY; targetRotation += 20.0f; sizeMultiplier -= dt_factor * 0.03f; if (sizeMultiplier <= 0.1f)readyToDie = true; } else SetState(FALLING); }
+			else if (swarmMode == SWARM_MODE_SWORD_PARADE) {
+				targetRotation = 0; nguKiem = true; state = WALKING;
+				if (swarmSlotIndex == 0 || leader == nullptr) {
+					velX = aiMovingRight ? 5.2f : -5.2f;
+					footX += velX * dt_factor;
+					if (footX <= sMinX + 75.0f) { footX = sMinX + 75.0f; aiMovingRight = true; }
+					else if (footX >= sMaxX - 75.0f) { footX = sMaxX - 75.0f; aiMovingRight = false; }
+					float baseY = std::max(sMinY + 120.0f, std::min(sMaxY - 90.0f, swarmTargetY > 1.0f ? swarmTargetY : (sMinY + (sMaxY - sMinY) * 0.35f)));
+					footY = baseY + sin(magicAuraAngle * 0.8f) * 20.0f * sizeMultiplier;
+					velY = 0.0f;
+					scaleX = aiMovingRight ? -1.0f : 1.0f;
+				}
+				else {
+					int rank = (swarmSlotIndex + 1) / 2;
+					float side = (swarmSlotIndex % 2 == 1) ? 1.0f : -1.0f;
+					float dir = leader->aiMovingRight ? 1.0f : -1.0f;
+					float tx = std::max(sMinX + 40.0f, std::min(sMaxX - 40.0f, leader->footX - dir * (rank * 55.0f * leader->sizeMultiplier)));
+					float ty = std::max(sMinY + 110.0f, std::min(sMaxY - 40.0f, leader->footY + side * (rank * 32.0f * leader->sizeMultiplier)));
+					float k = std::min(1.0f, 0.14f * dt_factor);
+					footX += (tx - footX) * k;
+					footY += (ty - footY) * k;
+					velX = (tx - footX) * 0.1f; velY = 0.0f;
+					aiMovingRight = leader->aiMovingRight;
+					scaleX = leader->scaleX;
+				}
+				needsRedraw = true;
+			}
+			else if (swarmMode == SWARM_MODE_FORMATION) {
+				targetRotation = 0; velX = 0; velY = 0;
+				float dx = swarmTargetX - footX;
+				float dy = swarmTargetY - footY;
+				if (std::abs(dx) > 6.0f || std::abs(dy) > 6.0f) {
+					float k = std::min(1.0f, 0.12f * dt_factor);
+					footX += dx * k;
+					footY += dy * k;
+					scaleX = (dx >= 0.0f) ? -1.0f : 1.0f;
+					if (state != WALKING) state = WALKING;
+				}
+				else {
+					footX = swarmTargetX;
+					footY = swarmTargetY;
+					if (state != SITTING) SetState(SITTING);
+					if (swarmSlotIndex > 0 && leader != nullptr) {
+						scaleX = (footX < leader->footX) ? -1.0f : 1.0f;
+					}
+				}
+				needsRedraw = true;
+			}
+			else if (swarmMode == SWARM_MODE_PATROL) {
+				targetRotation = 0; velX = 0; velY = 0;
+				float dx = swarmTargetX - footX;
+				float dy = swarmTargetY - footY;
+				if (std::abs(dx) > 12.0f || std::abs(dy) > 12.0f) {
+					float k = std::min(1.0f, 0.10f * dt_factor);
+					footX += dx * k;
+					footY += dy * k;
+					scaleX = (dx >= 0.0f) ? -1.0f : 1.0f;
+					if (state != WALKING) state = WALKING;
+					needsRedraw = true;
+				}
+				else {
+					footX = swarmTargetX;
+					footY = swarmTargetY;
+					if (state != SITTING_DANGLE && state != SITTING && state != CLIMBING) {
+						SetState(SITTING_DANGLE);
+					}
+					float midX = sMinX + (sMaxX - sMinX) * 0.5f;
+					scaleX = (footX < midX) ? -1.0f : 1.0f;
+				}
+			}
 			else if (state == CLIMBING) {
 				// ─── [11/11] SOÁT LẠI TƯỜNG ĐANG LEO MỖI KHUNG HÌNH ───────────────────────────
 				// Trước đây climbWallX/climbMinY/climbMaxY là ảnh chụp một lần lúc bắt đầu leo, và
@@ -8725,14 +9234,59 @@ public:
 				// tường mép màn hình (detectedHwnd == NULL) thì vẫn leo như thường.
 				if (hitWall && detectedHwnd != NULL && TrongVungNhuong(env, detectedWallX)) { hitWall = false; aiMovingRight = !aiMovingRight; }
 				if (hitWall && !needsPopLanding) { bool shouldClimb = false; if (state == FALLING) { if (GetRandomInt(0, 99) < Config::PROB_CLIMB_WALL_FALL)shouldClimb = true; } else if (state == WALKING || state == IDLE) { if (GetRandomInt(0, 99) < Config::PROB_CLIMB_WALL_WALK)shouldClimb = true; else aiMovingRight = !aiMovingRight; }if (shouldClimb) { SetState(CLIMBING, &env); climbWallIsLeft = detectedWallIsLeft; climbWallX = detectedWallX; climbMinY = detectedMinY; climbMaxY = detectedMaxY; climbDirY = (footY <= climbMinY + (climbMaxY - climbMinY) * 0.4f) ? 1 : ((GetRandomInt(0, 99) < 80) ? -1 : 1); climbedWindow = detectedHwnd; velX = 0; velY = 0; footX = climbWallIsLeft ? climbWallX + Config::CLIMB_OFFSET_X : climbWallX - Config::CLIMB_OFFSET_X; return; } }
-				if (footY >= nearestFloor) {
-					footY = nearestFloor; velY = 0;
-					if (state == FALLING) { if (DuocKhinhThan()) songDat = 0.7f; if (needsPopLanding) { SetState(POPPING); needsPopLanding = false; } else if (isFetchingOut) { SetState(WALKING); } else { SetState(GetRandomInt(0, 1) == 0 ? WALKING : IDLE); } }
+				if (footY >= nearestFloor || (swarmMode == SWARM_MODE_CHORUS && state != FALLING && swarmChorusBaseY > 0.0f)) {
+					if (swarmMode == SWARM_MODE_CHORUS) {
+						if (footY >= nearestFloor) {
+							swarmChorusBaseY = nearestFloor;
+							footY = nearestFloor;
+							velY = 0;
+						}
+						if (state == FALLING) SetState(WALKING);
+					} else {
+						footY = nearestFloor; velY = 0;
+						if (state == FALLING) { if (DuocKhinhThan()) songDat = 0.7f; if (needsPopLanding) { SetState(POPPING); needsPopLanding = false; } else if (isFetchingOut) { SetState(WALKING); } else { SetState(GetRandomInt(0, 1) == 0 ? WALKING : IDLE); } }
+					}
 					if (isFetchingOut) { if (footX > sMaxX + 100 || footX < sMinX - 100) { isFetchingOut = false; aiMovingRight = (footX < sMinX); SetState(FETCHING); fetchPhase = 1; float walkDist = 850.0f + (float)GetRandomInt(0, 350); fetchTargetX = aiMovingRight ? (footX + walkDist) : (footX - walkDist); } }
 					else if (state == FETCHING) { if (fetchPhase == 1) { if ((aiMovingRight && footX >= fetchTargetX) || (!aiMovingRight && footX <= fetchTargetX)) { fetchPhase = 2; animProgress = 0.0f; } } else if (fetchPhase == 2) { animProgress += dt_factor * 0.015f; if (animProgress >= 1.0f) { const bool launched = (appToLaunch == 999) ? LaunchAndResizeApp(appToLaunch, dynamicAppToLaunch) : LaunchAndResizeApp(appToLaunch, ""); if (!launched && YuyukoModules::LaYeuCauZalo(appToLaunch, dynamicAppToLaunch) && bubble) { bubble->show(u8"Trên máy chưa cài Zalo hoặc module Zalo đang tắt nha Chủ nhân!", 6.0f); needsRedraw = true; } SetState(IDLE); } } }
+					else if (swarmMode == SWARM_MODE_CATCH_BALL) {
+						float dist = swarmTargetX - footX;
+						if (std::abs(dist) > 8.0f) {
+							velX = (dist > 0.0f) ? 4.2f : -4.2f;
+							aiMovingRight = (velX > 0.0f);
+							scaleX = aiMovingRight ? -1.0f : 1.0f;
+							if (state != WALKING && state != POPPING) state = WALKING;
+						}
+						else {
+							footX = swarmTargetX;
+							velX = 0.0f;
+							if (state == WALKING) state = IDLE;
+							float lookX = g_swarmBall.active ? g_swarmBall.x : (sMinX + (sMaxX - sMinX) * 0.5f);
+							scaleX = (lookX >= footX) ? -1.0f : 1.0f;
+						}
+						needsRedraw = true;
+					}
+					else if (swarmMode == SWARM_MODE_CHORUS) {
+						float dist = swarmTargetX - footX;
+						if (std::abs(dist) > 6.0f) {
+							velX = (dist > 0.0f) ? 4.5f : -4.5f;
+							aiMovingRight = (velX > 0.0f);
+							scaleX = aiMovingRight ? -1.0f : 1.0f;
+							if (state != WALKING) state = WALKING;
+						}
+						else {
+							footX = swarmTargetX;
+							velX = 0.0f;
+							if (state != IDLE && state != POPPING) state = IDLE;
+							if (swarmChorusBaseY <= 0.0f) swarmChorusBaseY = nearestFloor;
+							float hop = std::abs(sin(magicAuraAngle * 2.0f + swarmSlotIndex * 0.6f)) * 16.0f * sizeMultiplier;
+							footY = swarmChorusBaseY - hop;
+							scaleX = (swarmSlotIndex % 2 == 0) ? -1.0f : 1.0f;
+							needsRedraw = true;
+						}
+					}
 					else if (state == SWARM_FOLLOW) { if (leader != nullptr) { float dist = leader->footX - footX; if (abs(dist) > 60.0f * sizeMultiplier) { velX = (dist > 0) ? 3.0f : -3.0f; aiMovingRight = (velX > 0); } else velX = 0; } else { if (footX > sMaxX - 50.0f)aiMovingRight = false; else if (footX < sMinX + 50.0f)aiMovingRight = true; velX = aiMovingRight ? 2.5f : -2.5f; } }
 					else if (state == SWARM_GATHER) { float dist = swarmTargetX - footX; if (abs(dist) > 5.0f) { velX = (dist > 0) ? 4.0f : -4.0f; aiMovingRight = (velX > 0); } else { velX = 0; SetState(SITTING); aiMovingRight = (footX < sMinX + (sMaxX - sMinX) / 2.0f); scaleX = aiMovingRight ? -1.0f : 1.0f; } }
-					else if (state == WALKING || state == IDLE) {
+					else if ((state == WALKING || state == IDLE) && swarmMode == SWARM_NONE) {
 						aiTimer += dt_factor;
 						if (aiTimer > timeToChange && !isTyping && thuanDiCon <= 0) {
 							// 1. Kiểm tra Teleport tự động: Cooldown 15 phút (900s) + Tỉ lệ 0.01 (1%)
@@ -8770,7 +9324,26 @@ public:
 				else if (state == WALKING || state == IDLE) { if (grabbedEdge && GetRandomInt(0, 99) < Config::PROB_CLIMB_DOWN_EDGE && !isTyping && !TrongVungNhuong(env, detectedWallX)) { SetState(CLIMBING, &env); climbWallIsLeft = detectedWallIsLeft; climbWallX = detectedWallX; climbMinY = detectedMinY; climbMaxY = detectedMaxY; climbDirY = 1; climbedWindow = detectedHwnd; velX = 0; velY = 0; footX = climbWallIsLeft ? climbWallX + Config::CLIMB_OFFSET_X : climbWallX - Config::CLIMB_OFFSET_X; footY += 15.0f; } else SetState(FALLING); }
 				else if (state != CASTING && state != POPPING && state != FALLING && state != MERGE_CLONE_FLY && state != MERGE_LEADER && state != FETCHING) { SetState(FALLING); }
 			}
-			if ((int)prevX != (int)footX || (int)prevY != (int)footY)needsRedraw = true;
+			if ((int)prevX != (int)footX || (int)prevY != (int)footY || (int)round(prevX) != (int)round(footX) || (int)round(prevY) != (int)round(footY)) needsRedraw = true;
+			if (!debugFallingChecked) {
+				if (state == FALLING && !isDragging && !isFrozen) {
+					if (debugFallingTicks == 0) debugFallingInitY = prevY;
+					debugFallingTicks++;
+					if (std::abs(footY - debugFallingInitY) >= 0.5f) {
+						debugFallingChecked = true;
+					} else if (debugFallingTicks >= 60) {
+						char diagBuf[256];
+						snprintf(diagBuf, sizeof(diagBuf),
+							"[YUYUKO-DIAG] FALLING stuck 60 ticks: footX=%.1f footY=%.1f sMinY=%.1f sMaxY=%.1f state=%d isFrozen=%d globalCmd=%d\n",
+							footX, footY, sMinY, sMaxY, (int)state, isFrozen ? 1 : 0, globalCmd);
+						OutputDebugStringA(diagBuf);
+						if (Config::SHOW_DEBUG_LOG) cout << diagBuf;
+						debugFallingChecked = true;
+					}
+				} else if (state != FALLING) {
+					debugFallingChecked = true;
+				}
+			}
 		}
 		magicAuraAngle += dt_factor * 0.05f; // Luôn xoay góc Aura để vẽ vòng sáng Tu tiên
 		BuocThanThong(dt_factor / 60.0f, env);
@@ -8786,8 +9359,9 @@ public:
 
 		// --- LOGIC HÚT LINH KHÍ VÀ ĐỘ KIẾP ---
 		if (isCultivating && !isBreakingThrough) {
-			linhKhi += dt_factor * 0.5f; // Hút tự động
-			if (state == SITTING || state == SITTING_DANGLE) linhKhi += dt_factor * 1.5f; // Ngồi thiền hút nhanh x3
+			float heSoLinhKhi = (swarmMode == SWARM_MODE_FORMATION) ? 1.5f : 1.0f;
+			linhKhi += dt_factor * 0.5f * heSoLinhKhi; // Hút tự động (x1.5 khi kết trận)
+			if (state == SITTING || state == SITTING_DANGLE) linhKhi += dt_factor * 1.5f * heSoLinhKhi; // Ngồi thiền hút nhanh x3
 
 			// Mốc Cảnh Giới
 			int nextRealm = CanhGioiKeTiep(canhGioi, linhKhi);
@@ -9098,7 +9672,7 @@ public:
 				} animClock.restart(); needsRedraw = true;
 			}
 		}
-		if (state == SITTING || state == SITTING_DANGLE) { sittingDurationCounter += dt_factor; if (sittingDurationCounter > HanNgoi() && !isTyping) { if (state == SITTING) { if (!DangTuDoKiep() || haiDang.LaBachNguyet()) SetState(WALKING); } else if (dangleState == DS_NORMAL) SetState(IDLE); } }
+		if (state == SITTING || state == SITTING_DANGLE) { sittingDurationCounter += dt_factor; if (sittingDurationCounter > HanNgoi() && !isTyping && swarmMode == SWARM_NONE) { if (state == SITTING) { if (!DangTuDoKiep() || haiDang.LaBachNguyet()) SetState(WALKING); } else if (dangleState == DS_NORMAL) SetState(IDLE); } }
 	}
 
 	Shimeji* Update(const map<ActionState, vector<sf::Texture>>& textures, const GlobalEnvironment& env, int count, bool& alive, float dt_factor, int& globalCmd, const sf::Font& font) {
@@ -9277,24 +9851,28 @@ public:
 
 		bool hasActiveUI = (bubble->timer > 0.0f) || (!timerBubble->timers.empty() && !timerBubble->isMediaHidden);
 		bool coCanhTuTien = ((state == SITTING || state == SITTING_CASTING || isBreakingThrough) && isCultivating) || state == MERGE_LEADER || canhGioi > 0 || isBreakingThrough || CoThanThongDangHien();
+		const bool coTranTuLinhVe = (swarmMode == SWARM_MODE_FORMATION && isPrimaryClone && !g_swarmFormationPeers.empty());
+		const bool coBongTapThe = (g_swarmBall.active && g_swarmBall.drawOwnerIdx == swarmSlotIndex);
 
-		if (state != lastRenderedState || scaleX != lastRenderedScaleX || rotation != lastRenderedRotation
-			|| sizeMultiplier != lastRenderedSize || canhGioi != lastRenderedCanhGioi
-			|| isCultivating != lastRenderedCultivating || isBreakingThrough != lastRenderedBreakingThrough
-			|| nguKiem != lastRenderedNguKiem || hasActiveUI != lastRenderedActiveUI
-			|| coCanhTuTien != lastRenderedCoCanhTuTien) {
+		if (state != lastRenderedState || currentFrame != lastRenderedRawFrame || scaleX != lastRenderedScaleX
+			|| rotation != lastRenderedRotation || sizeMultiplier != lastRenderedSize
+			|| canhGioi != lastRenderedCanhGioi || isCultivating != lastRenderedCultivating
+			|| isBreakingThrough != lastRenderedBreakingThrough || nguKiem != lastRenderedNguKiem
+			|| hasActiveUI != lastRenderedActiveUI || coCanhTuTien != lastRenderedCoCanhTuTien
+			|| Config::SHOW_WINDOW_FRAME != lastRenderedShowFrame || coBongTapThe || coTranTuLinhVe) {
 			needsRedraw = true;
 		}
-		if (state == FETCHING || isRecordingVoice) {
+		if (state == FETCHING || state == DRAGGED || isDragging || isRecordingVoice) {
 			needsRedraw = true;
 		}
 
-		if (!needsRedraw && !hasActiveUI && !coCanhTuTien && state != FETCHING) {
+		if (!needsRedraw && !hasActiveUI && !coCanhTuTien && !coTranTuLinhVe && !coBongTapThe && state != FETCHING && state != DRAGGED && !isDragging) {
 			hasCachedLayout = false;
 			return false;
 		}
 
-		const bool lodThap = (totalClones > 4 && !isPrimaryClone);
+		const bool boCanhPhuTrongTran = (swarmMode == SWARM_MODE_FORMATION && !isPrimaryClone);
+		const bool lodThap = (totalClones > 4 && !isPrimaryClone) || boCanhPhuTrongTran;
 		g_lodThapRender = lodThap;
 
 		window->setActive(true);
@@ -9780,7 +10358,7 @@ public:
 			}
 			else if (renderRealm >= CANH_GIOI_TOI_DA) {
 				CanhDoKiep canh;
-				canh.t = magicAuraAngle / 3.0f; // magicAuraAngle tăng 3 đơn vị mỗi giây
+				canh.t = fmod(magicAuraAngle / 3.0f, 14400.0f); // Wrap time to preserve shader float precision
 				canh.hai = haiDang;
 				canh.tamX = currentWinWidth / 2.0f;
 				canh.tiLe = sizeMultiplier;
@@ -9789,6 +10367,7 @@ public:
 				canh.lechTam = isBreakingThrough ? 0.0f : auraHeightOffset - 220.0f;
 				canh.chanY = 600.0f + (shimejiPosInWindow.y - canh.dayY) / sizeMultiplier;
 				canh.hien = isBreakingThrough ? DoKiep::Ss(4.3f, 5.2f, breakThroughTimer) : 1.0f;
+				canh.lodThap = (totalClones > 3 && !isPrimaryClone) || boCanhPhuTrongTran;
 				VeCanhDoKiep(*window, canh);
 			}
 			// Cảnh 6-8: mỗi cảnh một hình riêng, lúc nào cũng hiện đủ
@@ -10022,9 +10601,39 @@ public:
 		if (coCanhTuTien) {
 			if (xeKhong.dangChay) LamMoLopVuaVe(xeKhong.Hut()); // Hào quang khuất dần theo người
 			VeThanThong(textures, shimejiPosInWindow);
-			if (!lodThap || isCultivating || isBreakingThrough || xeKhong.dangChay) {
+			if ((!lodThap && !boCanhPhuTrongTran) || isBreakingThrough || xeKhong.dangChay) {
 				LocManChe();
 			}
+		}
+		if (coTranTuLinhVe) {
+			static thread_local sf::VertexArray tiaTran(sf::Triangles);
+			tiaTran.clear();
+			const sf::Vector2f tamTran = shimejiPosInWindow - sf::Vector2f(0.0f, 52.0f * sizeMultiplier);
+			const float maxX = (float)currentWinWidth - 18.0f;
+			const float maxY = (float)currentWinHeight - 14.0f;
+			for (size_t idx = 0; idx < g_swarmFormationPeers.size(); idx++) {
+				sf::Vector2f p = tamTran + (g_swarmFormationPeers[idx] - sf::Vector2f(footX, footY));
+				p.x = std::max(18.0f, std::min(maxX, p.x));
+				p.y = std::max(18.0f, std::min(maxY, p.y));
+				sf::Vector2f d = tamTran - p;
+				float len = std::sqrt(d.x * d.x + d.y * d.y);
+				if (len < 6.0f) continue;
+				sf::Vector2f n(-d.y / len * (2.6f * sizeMultiplier), d.x / len * (2.6f * sizeMultiplier));
+				float pulse = 0.55f + 0.45f * sin(magicAuraAngle * 2.2f + (float)idx * 1.1f);
+				sf::Color cNgoai(130, 210, 255, (sf::Uint8)(110.0f * pulse));
+				sf::Color cTrong(240, 250, 255, (sf::Uint8)(195.0f * pulse));
+				sf::Color cTan(130, 210, 255, 0);
+				tiaTran.append(sf::Vertex(p + n * 0.4f, cTan));
+				tiaTran.append(sf::Vertex(p - n * 0.4f, cTan));
+				tiaTran.append(sf::Vertex(tamTran + n, cNgoai));
+				tiaTran.append(sf::Vertex(p - n * 0.4f, cTan));
+				tiaTran.append(sf::Vertex(tamTran + n, cNgoai));
+				tiaTran.append(sf::Vertex(tamTran - n, cNgoai));
+				tiaTran.append(sf::Vertex(p, cNgoai));
+				tiaTran.append(sf::Vertex(tamTran + n * 0.3f, cTrong));
+				tiaTran.append(sf::Vertex(tamTran - n * 0.3f, cTrong));
+			}
+			if (tiaTran.getVertexCount() > 0) window->draw(tiaTran, addStates);
 		}
 		// --- PHẦN II: VẼ SHIMEJI ---
 		ActionState renderState = (state == TELEPORT_OUT || state == TELEPORT_IN) ? KhungDichChuyen() : ((nguKiem && state == WALKING) ? IDLE : state); // Đạp kiếm thì đứng yên trên kiếm
@@ -10094,7 +10703,21 @@ public:
 			// =================================================================
 			// =================================================================
 		}
-
+		if (coBongTapThe) {
+			float bx = g_swarmBall.x - (float)winX;
+			float by = g_swarmBall.y - (float)winY;
+			if (bx >= 16.0f && bx <= (float)currentWinWidth - 16.0f && by >= 16.0f && by <= (float)currentWinHeight - 16.0f) {
+				const float orbR = 11.0f * sizeMultiplier;
+				VeQuangMem(*window, sf::Vector2f(bx, by), orbR * 2.4f, sf::Color(255, 160, 225, 145), addStates);
+				sf::CircleShape orb(orbR, 20);
+				orb.setOrigin(orbR, orbR);
+				orb.setPosition(bx, by);
+				orb.setFillColor(sf::Color(255, 232, 246, 255));
+				orb.setOutlineThickness(2.0f * sizeMultiplier);
+				orb.setOutlineColor(sf::Color(235, 110, 195, 255));
+				window->draw(orb);
+			}
+		}
 
 		// --- PHẦN III: VẼ UI BONG BÓNG CHAT VÀ TIMER ĐỘC LẬP ---
 		if (hasActiveUI || needsRedraw) {
@@ -10157,6 +10780,7 @@ public:
 
 		window->display();
 		lastRenderedState = state;
+		lastRenderedRawFrame = currentFrame;
 		lastRenderedScaleX = scaleX;
 		lastRenderedRotation = rotation;
 		lastRenderedSize = sizeMultiplier;
@@ -10166,6 +10790,7 @@ public:
 		lastRenderedNguKiem = nguKiem;
 		lastRenderedActiveUI = hasActiveUI;
 		lastRenderedCoCanhTuTien = coCanhTuTien;
+		lastRenderedShowFrame = Config::SHOW_WINDOW_FRAME;
 		hasCachedLayout = false;
 		g_lodThapRender = false;
 		needsRedraw = false;
@@ -23877,6 +24502,296 @@ void ExecuteYuyukoAction(Shimeji* s, string cmd, string target, HWND fgWindow, i
 	}
 }
 // =====================================================================
+// CÁC HÀM ĐIỀU PHỐI HOẠT ĐỘNG TẬP THỂ ĐA CLONE (SWARM 101..108)
+// =====================================================================
+static void DonConTroDanKhiXoa(std::vector<std::unique_ptr<Shimeji>>& population, const Shimeji* deadPtr) {
+	if (!deadPtr) return;
+	for (auto& s : population) {
+		if (!s || s.get() == deadPtr) continue;
+		if (s->leader == deadPtr) {
+			s->leader = nullptr;
+			if (s->swarmMode == SWARM_MODE_FORMATION || s->swarmMode == SWARM_MODE_SWORD_PARADE) {
+				s->swarmMode = SWARM_NONE;
+				s->nguKiem = false;
+				s->SetState(FALLING);
+			}
+		}
+	}
+}
+
+static void NemLinhCauSang(const std::vector<std::unique_ptr<Shimeji>>& population, int fromIdx, int toIdx) {
+	if (fromIdx < 0 || toIdx < 0 || fromIdx >= (int)population.size() || toIdx >= (int)population.size()) return;
+	const Shimeji* src = population[fromIdx].get();
+	const Shimeji* dst = population[toIdx].get();
+	if (!src || !dst) return;
+	const float sx = src->footX;
+	const float sy = src->footY - 56.0f * src->sizeMultiplier;
+	const float tx = dst->footX;
+	const float ty = dst->footY - 56.0f * dst->sizeMultiplier;
+	const float grav = 0.35f;
+	const float ticks = 45.0f;
+	g_swarmBall.active = true;
+	g_swarmBall.x = sx;
+	g_swarmBall.y = sy;
+	g_swarmBall.vx = (tx - sx) / ticks;
+	g_swarmBall.vy = (ty - sy) / ticks - 0.5f * grav * ticks;
+	g_swarmBall.holderIdx = fromIdx;
+	g_swarmBall.receiverIdx = toIdx;
+	g_swarmBall.drawOwnerIdx = fromIdx;
+	g_swarmBall.timer = 0.0f;
+}
+
+static void KetThucHoatDongTapThe(std::vector<std::unique_ptr<Shimeji>>& population) {
+	g_swarmBall.active = false;
+	g_swarmFormationPeers.clear();
+	for (auto& s : population) {
+		if (!s) continue;
+		s->swarmMode = SWARM_NONE;
+		s->leader = nullptr;
+		s->nguKiem = false;
+		if (s->state != MERGE_LEADER && s->state != MERGE_CLONE_FLY && s->state != MERGE_CLONE_WALK) {
+			s->SetState(FALLING);
+		}
+	}
+}
+
+static void KhoiTaoHoatDongTapThe(int cmd, std::vector<std::unique_ptr<Shimeji>>& population, const GlobalEnvironment& env, float& chorusSpeakTimer) {
+	const int n = (int)population.size();
+	if (n <= 1) return;
+	RECT work = TimWorkRectGanNhat(env, population[0]->footX, population[0]->footY, population[0]->hwnd);
+	const float wL = (float)work.left, wT = (float)work.top, wR = (float)work.right, wB = (float)work.bottom;
+	const float centerX = wL + (wR - wL) * 0.5f;
+
+	g_swarmBall.active = false;
+	g_swarmFormationPeers.clear();
+	for (int k = 0; k < n; k++) {
+		population[k]->swarmSlotIndex = k;
+		population[k]->swarmTotalCount = n;
+		population[k]->swarmChorusBaseY = 0.0f;
+	}
+
+	if (cmd == 101) {
+		for (int k = 0; k < n; k++) {
+			population[k]->swarmMode = SWARM_MODE_FOLLOW;
+			population[k]->SetState(SWARM_FOLLOW);
+			population[k]->leader = (k == 0) ? nullptr : population[k - 1].get();
+		}
+	}
+	else if (cmd == 102) {
+		for (int k = 0; k < n; k++) {
+			population[k]->swarmMode = SWARM_MODE_GATHER;
+			population[k]->SetState(SWARM_GATHER);
+			population[k]->swarmTargetX = std::max(wL + 40.0f, std::min(wR - 40.0f, centerX + (float)(GetRandomInt(0, 400) - 200)));
+			population[k]->leader = nullptr;
+		}
+	}
+	else if (cmd == 103) {
+		Shimeji* boss = population[0].get();
+		boss->swarmMode = SWARM_NONE;
+		boss->SetState(MERGE_LEADER);
+		boss->footY -= 150.0f * boss->sizeMultiplier;
+		for (int k = 1; k < n; k++) {
+			population[k]->swarmMode = SWARM_NONE;
+			population[k]->SetState(MERGE_CLONE_WALK);
+			population[k]->leader = boss;
+		}
+	}
+	else if (cmd == 104) {
+		Shimeji* tranNhan = population[0].get();
+		tranNhan->swarmMode = SWARM_MODE_FORMATION;
+		tranNhan->leader = nullptr;
+		tranNhan->swarmTargetX = centerX;
+		tranNhan->swarmTargetY = wB;
+		tranNhan->SetState(WALKING);
+		const float R = std::min(240.0f, 140.0f + (float)(n - 2) * 14.0f) * tranNhan->sizeMultiplier;
+		for (int k = 1; k < n; k++) {
+			float frac = (n <= 2) ? 0.5f : (float)(k - 1) / (float)(n - 2);
+			float ang = 0.08f * PI + 0.84f * PI * frac;
+			float tx = centerX + cos(ang) * R;
+			float ty = wB - sin(ang) * R * 0.25f;
+			population[k]->swarmMode = SWARM_MODE_FORMATION;
+			population[k]->leader = tranNhan;
+			population[k]->swarmTargetX = std::max(wL + 45.0f, std::min(wR - 45.0f, tx));
+			population[k]->swarmTargetY = std::max(wT + 140.0f, std::min(wB, ty));
+			population[k]->SetState(WALKING);
+		}
+	}
+	else if (cmd == 105) {
+		for (int k = 0; k < n; k++) {
+			bool benTrai = (k % 2 == 0);
+			float offset = (float)GetRandomInt(220, 350) * (benTrai ? -1.0f : 1.0f);
+			population[k]->swarmMode = SWARM_MODE_CATCH_BALL;
+			population[k]->leader = nullptr;
+			population[k]->swarmTargetX = std::max(wL + 50.0f, std::min(wR - 50.0f, centerX + offset));
+			population[k]->swarmTargetY = wB;
+			population[k]->SetState(WALKING);
+		}
+		NemLinhCauSang(population, 0, 1);
+	}
+	else if (cmd == 106) {
+		float baseY = wT + (wB - wT) * 0.35f;
+		population[0]->swarmMode = SWARM_MODE_SWORD_PARADE;
+		population[0]->leader = nullptr;
+		population[0]->swarmTargetY = baseY;
+		population[0]->aiMovingRight = true;
+		population[0]->SetState(WALKING);
+		population[0]->nguKiem = true;
+		for (int k = 1; k < n; k++) {
+			population[k]->swarmMode = SWARM_MODE_SWORD_PARADE;
+			population[k]->leader = population[0].get();
+			population[k]->swarmTargetY = baseY;
+			population[k]->SetState(WALKING);
+			population[k]->nguKiem = true;
+		}
+	}
+	else if (cmd == 107) {
+		const float spacing = 75.0f * population[0]->sizeMultiplier;
+		const float totalW = (float)(n - 1) * spacing;
+		const float startRowX = std::max(wL + 50.0f, std::min(wR - 50.0f - totalW, centerX - totalW * 0.5f));
+		for (int k = 0; k < n; k++) {
+			population[k]->swarmMode = SWARM_MODE_CHORUS;
+			population[k]->leader = nullptr;
+			population[k]->swarmTargetX = std::max(wL + 50.0f, std::min(wR - 50.0f, startRowX + (float)k * spacing));
+			population[k]->swarmTargetY = wB;
+			population[k]->swarmChorusBaseY = wB;
+			population[k]->SetState(WALKING);
+		}
+		chorusSpeakTimer = 3.7f;
+	}
+	else if (cmd == 108) {
+		std::vector<RECT> anchors;
+		for (const auto& w : env.windows) {
+			if (!w.isMax && (w.rect.right - w.rect.left) >= 160 && w.rect.top >= env.vTop + 120) {
+				anchors.push_back(w.rect);
+			}
+		}
+		if (anchors.empty()) {
+			for (const auto& w : env.windows) {
+				if ((w.rect.right - w.rect.left) >= 200 && w.rect.top >= env.vTop + 120) anchors.push_back(w.rect);
+			}
+		}
+		for (int k = 0; k < n; k++) {
+			population[k]->swarmMode = SWARM_MODE_PATROL;
+			population[k]->leader = nullptr;
+			if (!anchors.empty()) {
+				const RECT& r = anchors[k % anchors.size()];
+				float frac = ((float)((k / (int)anchors.size()) % 3) + 1.0f) / 4.0f;
+				float rx = (float)r.left + (float)(r.right - r.left) * frac;
+				population[k]->swarmTargetX = std::max((float)env.vLeft + 45.0f, std::min((float)env.vRight - 45.0f, rx));
+				population[k]->swarmTargetY = std::max((float)env.vTop + 120.0f, (float)r.top);
+			}
+			else {
+				const MonitorInfo& mon = !env.monitors.empty() ? env.monitors[k % env.monitors.size()] : MonitorInfo{ work, work, true };
+				bool phai = (k % 2 == 1);
+				population[k]->swarmTargetX = phai ? ((float)mon.workRect.right - 65.0f) : ((float)mon.workRect.left + 65.0f);
+				population[k]->swarmTargetY = (float)mon.workRect.bottom;
+			}
+			population[k]->SetState(WALKING);
+		}
+	}
+}
+
+static void CapNhatBongVaDongCa(std::vector<std::unique_ptr<Shimeji>>& population, const GlobalEnvironment& env, float dt_factor, float& chorusSpeakTimer, int& chorusSpeakerIdx) {
+	const int n = (int)population.size();
+	g_swarmFormationPeers.clear();
+	if (n == 0) {
+		g_swarmBall.active = false;
+		return;
+	}
+
+	if (population[0]->swarmMode == SWARM_MODE_FORMATION) {
+		for (int k = 1; k < n; k++) {
+			if (population[k]) g_swarmFormationPeers.push_back(sf::Vector2f(population[k]->footX, population[k]->footY));
+		}
+	}
+
+	bool hasCatchBall = false;
+	bool hasChorus = false;
+	for (int k = 0; k < n; k++) {
+		if (!population[k]) continue;
+		population[k]->swarmSlotIndex = k;
+		population[k]->swarmTotalCount = n;
+		if (population[k]->swarmMode == SWARM_MODE_CATCH_BALL) hasCatchBall = true;
+		if (population[k]->swarmMode == SWARM_MODE_CHORUS) hasChorus = true;
+	}
+
+	if (hasCatchBall && n > 1) {
+		if (!g_swarmBall.active) {
+			NemLinhCauSang(population, 0, 1);
+		}
+		else {
+			g_swarmBall.timer += dt_factor / 60.0f;
+			g_swarmBall.x += g_swarmBall.vx * dt_factor;
+			g_swarmBall.vy += 0.35f * dt_factor;
+			g_swarmBall.y += g_swarmBall.vy * dt_factor;
+
+			int bestOwner = 0;
+			float bestDistSq = 1e12f;
+			for (int k = 0; k < n; k++) {
+				if (!population[k]) continue;
+				float dx = g_swarmBall.x - population[k]->footX;
+				float dy = g_swarmBall.y - (population[k]->footY - 56.0f * population[k]->sizeMultiplier);
+				float d2 = dx * dx + dy * dy;
+				if (d2 < bestDistSq) { bestDistSq = d2; bestOwner = k; }
+			}
+			g_swarmBall.drawOwnerIdx = bestOwner;
+
+			RECT wr = TimWorkRectGanNhat(env, g_swarmBall.x, g_swarmBall.y, population[0]->hwnd);
+			int recv = g_swarmBall.receiverIdx;
+			if (recv < 0 || recv >= n || recv == g_swarmBall.holderIdx) recv = (g_swarmBall.holderIdx + 1) % n;
+			Shimeji* dst = population[recv].get();
+			const bool hitTarget = dst && (std::abs(g_swarmBall.x - dst->footX) < 35.0f && std::abs(g_swarmBall.y - (dst->footY - 56.0f * dst->sizeMultiplier)) < 58.0f && g_swarmBall.timer >= 0.22f);
+			const bool missed = (g_swarmBall.y > (float)wr.bottom + 20.0f || g_swarmBall.timer > 2.2f);
+			if (hitTarget || missed) {
+				if (dst && hitTarget) dst->SetState(POPPING);
+				if (g_isVoiceEnabled.load() && hitTarget && (g_swarmBall.throwCount % 2 == 0)) MessageBeep(0xFFFFFFFF);
+				g_swarmBall.throwCount++;
+				std::vector<int> candidates;
+				for (int k = 0; k < n; k++) {
+					if (k != recv && (k % 2) != (recv % 2)) candidates.push_back(k);
+				}
+				if (candidates.empty()) {
+					for (int k = 0; k < n; k++) if (k != recv) candidates.push_back(k);
+				}
+				int nextIdx = candidates.empty() ? ((recv + 1) % n) : candidates[GetRandomInt(0, (int)candidates.size() - 1)];
+				NemLinhCauSang(population, recv, nextIdx);
+			}
+		}
+	}
+	else {
+		g_swarmBall.active = false;
+	}
+
+	if (hasChorus) {
+		chorusSpeakTimer += dt_factor / 60.0f;
+		if (chorusSpeakTimer >= 4.5f) {
+			chorusSpeakTimer = 0.0f;
+			static const char* CHORUS_LINES[] = {
+				u8"Cố lên Chủ nhân! ✨",
+				u8"Hát tiếp nào~ ♪",
+				u8"Một hai ba nhảy! ☆",
+				u8"Yuyuko cổ vũ hết mình!"
+			};
+			int startIdx = chorusSpeakerIdx % n;
+			Shimeji* speaker = population[startIdx].get();
+			const bool dangBanBubble = speaker && speaker->bubble && (speaker->bubble->timer > 0.0f)
+				&& (speaker->bubble->isFocused || speaker->bubble->isShowingButtons);
+			if (speaker && speaker->bubble && !dangBanBubble) {
+				const char* msg = CHORUS_LINES[chorusSpeakerIdx % 4];
+				speaker->bubble->show(msg, 3.6f);
+				speaker->bubble->DatThuNho(true);
+				speaker->bubble->isFocused = false;
+				speaker->needsRedraw = true;
+			}
+			chorusSpeakerIdx++;
+		}
+	}
+	else {
+		chorusSpeakTimer = 0.0f;
+	}
+}
+
+// =====================================================================
 // ==========================================
 // HÀM MAIN CHÍNH
 // ==========================================
@@ -23964,6 +24879,7 @@ int main() {
 		if (hasFont) { fpsText.setFont(font); fpsText.setCharacterSize(22); fpsText.setFillColor(sf::Color::Yellow); fpsText.setOutlineColor(sf::Color::Black); fpsText.setOutlineThickness(1.5f); fpsText.setPosition(5.f, 5.f); }
 		sf::Clock envUpdateClock; sf::Clock frameClock; const float PHYSICS_TICK_RATE = 60.0f; const float RENDER_TICK_RATE = 60.0f; const float TIME_PER_PHYSICS_TICK = 1.0f / PHYSICS_TICK_RATE; const float TIME_PER_RENDER_TICK = 1.0f / RENDER_TICK_RATE; const float FIXED_DT_FACTOR = 60.0f / PHYSICS_TICK_RATE;
 		float physicsAccumulator = 0.0f; float renderAccumulator = 0.0f; int fpsFrames = 0; int currentFPS = 0; sf::Clock fpsMeasureClock; float autoSwarmTimer = 0.0f; float autoSwarmCooldown = 60.0f; float currentSwarmDuration = 0.0f; int activeAutoSwarm = 0;
+		float chorusSpeakTimer = 0.0f; int chorusSpeakerIdx = 0;
 
 		int globalCmd = 0;
 		while (!population.empty()) {
@@ -23998,9 +24914,18 @@ int main() {
 				f8Pressed = false;
 			}
 
+			bool assistantDrew = false;
 			if (yuyukoAssistant) {
+				static sf::Clock assistantDrawClock;
+				static bool assistantWasActive = false;
 				yuyukoAssistant->update(dt);
-				yuyukoAssistant->draw();
+				const bool assistantActive = yuyukoAssistant->isVisible || (yuyukoAssistant->mainPanelAnim > 0.0f);
+				if ((assistantActive || assistantWasActive) && assistantDrawClock.getElapsedTime().asSeconds() >= TIME_PER_RENDER_TICK) {
+					yuyukoAssistant->draw();
+					assistantDrawClock.restart();
+					assistantDrew = true;
+					assistantWasActive = assistantActive;
+				}
 			}
 
 			if (envUpdateClock.getElapsedTime().asSeconds() > Config::ENV_UPDATE_INTERVAL) { vector<HWND> hwnds; for (auto& s : population) hwnds.push_back(s->hwnd); UpdateEnvironment(env, hwnds); envUpdateClock.restart(); }
@@ -24009,8 +24934,24 @@ int main() {
 			// 1. VÒNG LẶP VẬT LÝ (Chạy theo tốc độ cố định - Fixed Timestep)
 			// =========================================================
 			while (physicsAccumulator >= TIME_PER_PHYSICS_TICK) {
-				if (activeAutoSwarm == 0) { autoSwarmTimer += TIME_PER_PHYSICS_TICK; if (autoSwarmTimer >= autoSwarmCooldown && population.size() > 1) { activeAutoSwarm = (GetRandomInt(0, 1) == 0) ? 101 : 102; globalCmd = activeAutoSwarm; currentSwarmDuration = 40.0f + (float)GetRandomInt(0, 30); autoSwarmTimer = 0.0f; } }
-				else { currentSwarmDuration -= TIME_PER_PHYSICS_TICK; if (currentSwarmDuration <= 0.0f) { activeAutoSwarm = 0; autoSwarmCooldown = 180.0f + (float)GetRandomInt(0, 180); for (auto& s : population) { if (s->state != MERGE_LEADER && s->state != MERGE_CLONE_FLY && s->state != MERGE_CLONE_WALK) { s->SetState(FALLING); s->leader = nullptr; } } } }
+				if (activeAutoSwarm == 0) {
+					autoSwarmTimer += TIME_PER_PHYSICS_TICK;
+					if (autoSwarmTimer >= autoSwarmCooldown && population.size() > 1) {
+						static const int SWARM_POOL[] = { 101, 102, 104, 105, 106, 107, 108 };
+						activeAutoSwarm = SWARM_POOL[GetRandomInt(0, 6)];
+						globalCmd = activeAutoSwarm;
+						currentSwarmDuration = 25.0f + (float)GetRandomInt(0, 20);
+						autoSwarmTimer = 0.0f;
+					}
+				}
+				else {
+					currentSwarmDuration -= TIME_PER_PHYSICS_TICK;
+					if (currentSwarmDuration <= 0.0f || population.size() <= 1) {
+						activeAutoSwarm = 0;
+						autoSwarmCooldown = 120.0f + (float)GetRandomInt(0, 120);
+						KetThucHoatDongTapThe(population);
+					}
+				}
 				if (population.size() > 0 && population[0]->state == MERGE_LEADER && population.size() == 1) { population[0]->SetState(FALLING); }
 
 				vector<std::unique_ptr<Shimeji>> babies; int currentCount = (int)population.size();
@@ -24020,10 +24961,11 @@ int main() {
 					bool alive = true;
 					Shimeji* babyPtr = population[i]->Update(globalTextures, env, currentCount, alive, FIXED_DT_FACTOR, globalCmd, font);
 					if (globalCmd == 3 || globalCmd == 5) break;
-					if (globalCmd == 4) { std::unique_ptr<Shimeji> survivor = std::move(population[i]); population.clear(); population.push_back(std::move(survivor)); babies.clear(); globalCmd = 0; break; }
+					if (globalCmd == 4) { std::unique_ptr<Shimeji> survivor = std::move(population[i]); survivor->swarmMode = SWARM_NONE; survivor->leader = nullptr; survivor->nguKiem = false; g_swarmBall.active = false; g_swarmFormationPeers.clear(); population.clear(); population.push_back(std::move(survivor)); babies.clear(); activeAutoSwarm = 0; globalCmd = 0; break; }
 					if (babyPtr) { babies.push_back(std::unique_ptr<Shimeji>(babyPtr)); currentCount++; }
 
 					if (!alive) {
+						DonConTroDanKhiXoa(population, population[i].get());
 						population[i].reset(); currentCount--;
 					}
 				}
@@ -24034,6 +24976,7 @@ int main() {
 							population[0]->sizeMultiplier += 0.1f;
 							population[0]->fusionWindowScale += 0.2f;
 							population[0]->linhKhi += population[i]->linhKhi;
+							DonConTroDanKhiXoa(population, population[i].get());
 							population[i].reset();
 							currentCount--;
 						}
@@ -24043,15 +24986,24 @@ int main() {
 				population.erase(std::remove(population.begin(), population.end(), nullptr), population.end());
 
 				if (globalCmd == 3 || globalCmd == 5) break;
-				if (globalCmd == 101 && population.size() > 1) { for (size_t k = 0; k < population.size(); k++) { population[k]->SetState(SWARM_FOLLOW); population[k]->leader = (k == 0) ? nullptr : population[k - 1].get(); } globalCmd = 0; break; }
-				if (globalCmd == 102 && population.size() > 1) { float centerX = env.vLeft + (env.vRight - env.vLeft) / 2.0f; for (auto& s : population) { s->SetState(SWARM_GATHER); s->swarmTargetX = centerX + (GetRandomInt(0, 400) - 200); s->leader = nullptr; } globalCmd = 0; break; }
-				if (globalCmd == 103) {
+				if ((globalCmd >= 101 && globalCmd <= 108)) {
 					if (population.size() > 1) {
-						Shimeji* boss = population[0].get(); boss->SetState(MERGE_LEADER); boss->footY -= 150.0f * boss->sizeMultiplier; for (size_t k = 1; k < population.size(); k++) { population[k]->SetState(MERGE_CLONE_WALK); population[k]->leader = boss; }
+						KhoiTaoHoatDongTapThe(globalCmd, population, env, chorusSpeakTimer);
+						if (globalCmd != 103) {
+							activeAutoSwarm = globalCmd;
+							if (currentSwarmDuration <= 0.0f) currentSwarmDuration = 30.0f + (float)GetRandomInt(0, 15);
+							autoSwarmTimer = 0.0f;
+						}
+						else {
+							activeAutoSwarm = 0;
+						}
 					}
-					globalCmd = 0; break;
+					globalCmd = 0;
 				}
 				for (auto& b : babies) population.push_back(std::move(b));
+				if (globalCmd != 3 && globalCmd != 5) globalCmd = 0;
+
+				CapNhatBongVaDongCa(population, env, FIXED_DT_FACTOR, chorusSpeakTimer, chorusSpeakerIdx);
 
 				physicsAccumulator -= TIME_PER_PHYSICS_TICK;
 			}
@@ -24103,19 +25055,33 @@ int main() {
 					}
 				}
 				if (!pendingMoves.empty()) {
-					HDWP hdwp = BeginDeferWindowPos((int)pendingMoves.size());
-					for (const auto& m : pendingMoves) {
+					bool batchMoved = false;
+					if (pendingMoves.size() > 1) {
+						HDWP hdwp = BeginDeferWindowPos((int)pendingMoves.size());
 						if (hdwp) {
-							hdwp = DeferWindowPos(hdwp, m.first->hwnd, NULL, m.second.x, m.second.y, 0, 0,
-								SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
-						} else {
-							SetWindowPos(m.first->hwnd, NULL, m.second.x, m.second.y, 0, 0,
-								SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+							for (const auto& m : pendingMoves) {
+								hdwp = DeferWindowPos(hdwp, m.first->hwnd, NULL, m.second.x, m.second.y, 0, 0,
+									SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+								if (!hdwp) break;
+							}
+							if (hdwp && EndDeferWindowPos(hdwp)) {
+								for (const auto& m : pendingMoves) {
+									m.first->lastWinX = m.second.x;
+									m.first->lastWinY = m.second.y;
+								}
+								batchMoved = true;
+							}
 						}
-						m.first->lastWinX = m.second.x;
-						m.first->lastWinY = m.second.y;
 					}
-					if (hdwp) EndDeferWindowPos(hdwp);
+					if (!batchMoved) {
+						for (const auto& m : pendingMoves) {
+							if (SetWindowPos(m.first->hwnd, NULL, m.second.x, m.second.y, 0, 0,
+								SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)) {
+								m.first->lastWinX = m.second.x;
+								m.first->lastWinY = m.second.y;
+							}
+						}
+					}
 				}
 
 				const int totalClones = (int)population.size();
@@ -24124,7 +25090,7 @@ int main() {
 						anyRendered = true;
 					}
 				}
-				if (anyRendered) {
+				if (anyRendered || assistantDrew) {
 					DwmFlush(); // Đồng bộ DWM 1 lần duy nhất cho toàn bộ clone trong frame
 				}
 
@@ -24140,10 +25106,12 @@ int main() {
 
 			// --- Tính toán và vẽ cửa sổ FPS ---
 			fpsFrames++;
+			bool fpsUpdated = false;
 			if (fpsMeasureClock.getElapsedTime().asSeconds() >= 1.0f) {
 				currentFPS = fpsFrames; fpsFrames = 0; fpsMeasureClock.restart();
+				fpsUpdated = true;
 			}
-			if (fpsWindow && fpsWindow->isOpen() && hasFont) {
+			if (fpsWindow && fpsWindow->isOpen() && hasFont && (fpsUpdated || anyRendered)) {
 				fpsWindow->clear(sf::Color::Black);
 				fpsText.setString("FPS: " + to_string(currentFPS));
 				fpsWindow->draw(fpsText);
@@ -24165,7 +25133,7 @@ int main() {
 			// 3. ĐỒNG BỘ WINDOWS VÀ TRẢ LẠI TÀI NGUYÊN CPU
 			// =========================================================
 			// Khi có clone vừa vẽ lại, DwmFlush() ở trên đã đồng bộ VSync; chỉ ngủ 1ms lúc nhàn rỗi.
-			if (!anyRendered) {
+			if (!anyRendered && !assistantDrew) {
 				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 			}
 			// Khúc này trở xuống là lệnh RevokeDragDrop... giữ nguyên như của Chủ nhân

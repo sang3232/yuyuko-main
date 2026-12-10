@@ -2353,6 +2353,300 @@ TEST(TuTien, CanhDoKiep_KhongTranVienTren_KhiDungVaNgoiTiLe07) {
 	}
 }
 
+TEST(DaClone, ChongDeLenNhau_ResolveSeparation_Va_SinhPhanThan) {
+	sf::Font font;
+	KIEM(font.loadFromFile("C:\\Windows\\Fonts\\segoeui.ttf"));
+	GlobalEnvironment env;
+	env.vLeft = 0; env.vTop = 0; env.vRight = 1920; env.vBottom = 1080;
+	MonitorInfo m; m.rect = { 0, 0, 1920, 1080 }; m.workRect = { 0, 0, 1920, 1040 }; m.isPrimary = true;
+	env.monitors.push_back(m);
+
+	// 1. Spawn separation: child spawns offset horizontally and bounces outward
+	auto parent = std::make_unique<Shimeji>(960.0f, 1040.0f, font);
+	ShowWindow(parent->hwnd, SW_HIDE);
+	parent->scaleX = -1.0f;
+	std::unique_ptr<Shimeji> baby;
+	parent->SinhPhanThan(baby, env, font);
+	KIEM(baby != nullptr);
+	ShowWindow(baby->hwnd, SW_HIDE);
+	KIEM(std::abs(baby->footX - parent->footX) >= 90.0f);
+	KIEM(baby->velY < -3.0f);
+	KIEM(std::abs(baby->velX) >= 2.0f);
+
+	// 2. Three clones starting at identical (960, 1040) separate cleanly via ResolveCloneSeparation
+	std::vector<std::unique_ptr<Shimeji>> pop;
+	for (int i = 0; i < 3; i++) {
+		pop.push_back(std::make_unique<Shimeji>(960.0f, 1040.0f, font));
+		ShowWindow(pop[i]->hwnd, SW_HIDE);
+		pop[i]->SetState(SITTING, &env);
+	}
+	for (int tick = 0; tick < 80; tick++) {
+		ResolveCloneSeparation(pop, env, 1.0f);
+	}
+	for (size_t i = 0; i < pop.size(); i++) {
+		KIEM(pop[i]->footX >= 45.0f && pop[i]->footX <= 1875.0f);
+		for (size_t j = i + 1; j < pop.size(); j++) {
+			KIEM(std::abs(pop[i]->footX - pop[j]->footX) >= 122.0f);
+		}
+	}
+
+	// 2b. Ten clones bunched near the right edge transfer pushes inward without crushing
+	std::vector<std::unique_ptr<Shimeji>> crowd;
+	for (int i = 0; i < 10; i++) {
+		crowd.push_back(std::make_unique<Shimeji>(1860.0f + (float)(i % 4) * 5.0f, 1040.0f, font));
+		ShowWindow(crowd[i]->hwnd, SW_HIDE);
+		crowd[i]->sizeMultiplier = 1.0f;
+		crowd[i]->SetState(SITTING, &env);
+	}
+	for (int tick = 0; tick < 150; tick++) {
+		ResolveCloneSeparation(crowd, env, 1.0f);
+	}
+	for (size_t i = 0; i < crowd.size(); i++) {
+		KIEM(crowd[i]->footX >= 45.0f && crowd[i]->footX <= 1875.0f);
+		for (size_t j = i + 1; j < crowd.size(); j++) {
+			KIEM(std::abs(crowd[i]->footX - crowd[j]->footX) >= 118.0f);
+		}
+	}
+
+	// 3. Focus yield zone splits even/odd slotIndex to opposite edges, while default -1 keeps nearest edge
+	GlobalEnvironment envFocus = env;
+	envFocus.focus.hwnd = (HWND)0x9999;
+	envFocus.focus.rect = { 0, 0, 1920, 1040 };
+	envFocus.focus.canTapTrung = true;
+	KIEM(TrongVungNhuong(envFocus, 960.0f));
+	BANG(ChonHuongDi(500.0f, true, envFocus, 50), false); // legacy 4-arg default uses nearest edge
+	BANG(ChonHuongDi(960.0f, true, envFocus, 50, 0), false); // even -> left edge
+	BANG(ChonHuongDi(960.0f, false, envFocus, 50, 1), true); // odd -> right edge
+}
+
+TEST(DaClone, OnDinhZOrder_Va_ChiaSlotTapTrungVaNoiDuoi) {
+	sf::Font font;
+	KIEM(font.loadFromFile("C:\\Windows\\Fonts\\segoeui.ttf"));
+	GlobalEnvironment env;
+	env.vLeft = 0; env.vTop = 0; env.vRight = 1920; env.vBottom = 1080;
+	MonitorInfo m; m.rect = { 0, 0, 1920, 1080 }; m.workRect = { 0, 0, 1920, 1040 }; m.isPrimary = true;
+	env.monitors.push_back(m);
+
+	std::vector<std::unique_ptr<Shimeji>> pop;
+	for (int i = 0; i < 4; i++) {
+		pop.push_back(std::make_unique<Shimeji>(900.0f, 1040.0f, font));
+		ShowWindow(pop[i]->hwnd, SW_HIDE);
+	}
+	float chorusTimer = 0.0f;
+	KhoiTaoHoatDongTapThe(102, pop, env, chorusTimer);
+	for (size_t i = 0; i < pop.size(); i++) {
+		BANG((int)pop[i]->state, (int)SWARM_GATHER);
+		for (size_t j = i + 1; j < pop.size(); j++) {
+			KIEM(std::abs(pop[i]->swarmTargetX - pop[j]->swarmTargetX) >= 120.0f);
+		}
+	}
+
+	// Z-order sync places dragging clone above non-dragging clones
+	pop[2]->isDragging = true;
+	DongBoThuTuZOrder(pop, true);
+	HWND nextAfter2 = GetNextWindow(pop[2]->hwnd, GW_HWNDNEXT);
+	KIEM(nextAfter2 == pop[0]->hwnd);
+	pop[2]->isDragging = false;
+	KetThucHoatDongTapThe(pop);
+}
+
+TEST(TuTien, CongHuongNhom_DongBoDaiSen_TangLinhKhi_Va_HoPhapDotPha) {
+	sf::Font font;
+	KIEM(font.loadFromFile("C:\\Windows\\Fonts\\segoeui.ttf"));
+	map<ActionState, vector<sf::Texture>> tex;
+	sf::Image im; im.create(64, 64, sf::Color(200, 150, 220, 255));
+	sf::Texture t; t.loadFromImage(im);
+	tex[IDLE].push_back(t);
+	tex[WALKING].push_back(t);
+	tex[SITTING].push_back(t);
+	tex[SITTING_CASTING].push_back(t);
+	tex[FALLING].push_back(t);
+
+	GlobalEnvironment env;
+	env.vLeft = 0; env.vTop = 0; env.vRight = 1920; env.vBottom = 1080;
+	MonitorInfo m; m.rect = { 0, 0, 1920, 1080 }; m.workRect = { 0, 0, 1920, 1040 }; m.isPrimary = true;
+	env.monitors.push_back(m);
+
+	g_groupCult = GroupCultivationState{};
+	g_groupCultResonators.clear();
+	std::vector<std::unique_ptr<Shimeji>> pop;
+	pop.push_back(std::make_unique<Shimeji>(760.0f, 1040.0f, font));
+	pop.push_back(std::make_unique<Shimeji>(920.0f, 1040.0f, font));
+	pop.push_back(std::make_unique<Shimeji>(1080.0f, 1040.0f, font));
+	for (auto& s : pop) {
+		ShowWindow(s->hwnd, SW_HIDE);
+		s->isCultivating = true;
+		s->canhGioi = 2;
+		s->linhKhi = 0.0f;
+		s->SetState(SITTING, &env);
+	}
+	pop[1]->canhGioi = 4; // Highest realm becomes leaderIdx
+
+	for (int tick = 0; tick < 10; tick++) {
+		CapNhatCongHuongNhom(pop, env, 1.0f);
+	}
+	BANG(g_groupCult.leaderIdx, 1);
+	BANG(g_groupCult.activeCultivators, 3);
+	KIEM(g_groupCult.resonanceLevel > 0.35f);
+	KIEM(pop[1]->isGroupLeader);
+	KIEM(!pop[0]->isGroupLeader && pop[0]->groupResonating);
+	KIEM(std::abs(pop[0]->magicAuraAngle - g_groupCult.syncedPhase) < 0.001f);
+	KIEM(std::abs(pop[1]->magicAuraAngle - g_groupCult.syncedPhase) < 0.001f);
+	BANG((int)g_groupCultResonators.size(), 2);
+
+	// 3 cultivators -> 1.5x linhKhi rate compared to solo
+	auto solo = std::make_unique<Shimeji>(400.0f, 1040.0f, font);
+	ShowWindow(solo->hwnd, SW_HIDE);
+	solo->isCultivating = true;
+	solo->canhGioi = 2;
+	solo->linhKhi = 0.0f;
+	solo->SetState(SITTING, &env);
+	std::unique_ptr<Shimeji> baby;
+	int cmd = 0;
+	pop[0]->linhKhi = 0.0f;
+	pop[0]->UpdatePhysics(env, 1.0f, baby, font, cmd);
+	solo->UpdatePhysics(env, 1.0f, baby, font, cmd);
+	KIEM(pop[0]->linhKhi > solo->linhKhi * 1.49f);
+	KIEM(pop[0]->linhKhi < solo->linhKhi * 1.51f);
+
+	int wx = 0, wy = 0;
+	pop[1]->PrepareWindowMove(env, wx, wy);
+	KIEM(pop[1]->Render(tex, env, font, 3, true));
+	pop[0]->PrepareWindowMove(env, wx, wy);
+	KIEM(pop[0]->Render(tex, env, font, 3, false));
+
+	// Breakthrough Guardian ritual & outward explosion shockwave at 4.3s
+	pop[1]->isBreakingThrough = true;
+	pop[1]->targetCanhGioi = 5;
+	pop[1]->breakThroughTimer = 1.0f;
+	pop[1]->daTruyenXungKich = false;
+	pop[0]->footX = 860.0f; // within 140px of pop[1] at 920 -> pushes away before sitting
+	pop[0]->SetState(IDLE, &env);
+	for (int tick = 0; tick < 35; tick++) {
+		CapNhatCongHuongNhom(pop, env, 1.0f);
+	}
+	KIEM(std::abs(pop[0]->footX - pop[1]->footX) >= 138.0f);
+	KIEM(pop[0]->hoPhapDotPha);
+	KIEM(pop[2]->state == SITTING);
+
+	pop[1]->breakThroughTimer = 4.35f;
+	CapNhatCongHuongNhom(pop, env, 1.0f);
+	KIEM(pop[1]->daTruyenXungKich);
+	BANG((int)pop[0]->state, (int)FALLING);
+	BANG((int)pop[2]->state, (int)FALLING);
+	KIEM(pop[0]->songDat >= 0.5f);
+	KIEM(std::abs(pop[0]->velX) > 3.0f);
+
+	g_groupCult = GroupCultivationState{};
+	g_groupCultResonators.clear();
+}
+
+TEST(TuTien, CongHuongCanhCao_Va_DoKiep_HoPhapNhe_KhongChamMep) {
+	sf::RenderTexture rt;
+	KIEM(rt.create(600, 600));
+	KIEM(rt.setActive(true));
+
+	// Test Grades 6, 7, 8 in both Leader (congHuong=0.8) and Resonator (laHoPhap=true) modes
+	for (int cg : { 6, 7, 8 }) {
+		for (bool laHoPhap : { false, true }) {
+			rt.clear(sf::Color(1, 1, 1, 0));
+			ThamSoCanhCao canh;
+			canh.t = 3.2f;
+			canh.m = 1.0f;
+			canh.tamX = 300.0f;
+			canh.dayY = 600.0f;
+			canh.tiLe = 1.0f;
+			canh.huong = 1.0f;
+			canh.congHuong = laHoPhap ? 0.0f : 0.8f;
+			canh.laHoPhap = laHoPhap;
+			canh.huongVeTam = sf::Vector2f(0.8f, -0.6f);
+			VeCanhCao(rt, cg, canh);
+			rt.display();
+			const sf::Image img = rt.getTexture().copyToImage();
+			KIEM(DemPixelKhacKhoaMau(img) > 20);
+			BANG(DemChamMepAnh(img), 0);
+		}
+	}
+
+	// Test Grade 9 CanhDoKiep in both Leader resonance and Ho Phap lightweight lightning mode
+	for (bool hoanNguyen : { false, true }) {
+		for (bool laHoPhap : { false, true }) {
+			rt.clear(sf::Color(1, 1, 1, 0));
+			CanhDoKiep dk;
+			dk.t = 4.6f;
+			dk.hai.p = 0.72f;
+			dk.hai.q = 0.35f;
+			dk.hai.dangHoanNguyen = hoanNguyen;
+			dk.hai.daiSen = 1.0f;
+			dk.tamX = 300.0f;
+			dk.dayY = 600.0f;
+			dk.tiLe = 1.0f;
+			dk.chanY = 540.0f;
+			dk.hien = 1.0f;
+			dk.congHuong = laHoPhap ? 0.0f : 0.85f;
+			dk.laHoPhap = laHoPhap;
+			dk.huongVeTam = sf::Vector2f(0.7f, -0.7f);
+			VeCanhDoKiep(rt, dk);
+			rt.display();
+			const sf::Image img = rt.getTexture().copyToImage();
+			KIEM(DemPixelKhacKhoaMau(img) > 50);
+			BANG(DemChamMepAnh(img), 0);
+		}
+	}
+}
+
+TEST(DaClone, VanKiem_TanAnh_Va_CongXeKhongTapTheLechPha) {
+	sf::Font font;
+	KIEM(font.loadFromFile("C:\\Windows\\Fonts\\segoeui.ttf"));
+	GlobalEnvironment env;
+	env.vLeft = 0; env.vTop = 0; env.vRight = 1920; env.vBottom = 1080;
+	MonitorInfo m; m.rect = { 0, 0, 1920, 1080 }; m.workRect = { 0, 0, 1920, 1040 }; m.isPrimary = true;
+	env.monitors.push_back(m);
+
+	std::vector<std::unique_ptr<Shimeji>> pop;
+	pop.push_back(std::make_unique<Shimeji>(1825.0f, 380.0f, font));
+	pop.push_back(std::make_unique<Shimeji>(1760.0f, 414.0f, font));
+	pop.push_back(std::make_unique<Shimeji>(1760.0f, 346.0f, font));
+	for (auto& s : pop) ShowWindow(s->hwnd, SW_HIDE);
+	pop[0]->canhGioi = BAC_THUAN_DI;
+	pop[1]->canhGioi = BAC_THUAN_DI;
+
+	float chorusTimer = 0.0f;
+	KhoiTaoHoatDongTapThe(106, pop, env, chorusTimer);
+	pop[0]->footX = 1835.0f; // Near right bounce edge (1920 - 75 = 1845)
+	std::unique_ptr<Shimeji> baby;
+	int cmd = 0;
+	for (int tick = 0; tick < 8; tick++) {
+		for (auto& s : pop) s->UpdatePhysics(env, 1.0f, baby, font, cmd);
+	}
+	KIEM(!pop[0]->aiMovingRight);
+	KIEM(pop[0]->swordBoostTimer > 0.0f);
+	KIEM(!pop[0]->tanAnh.empty());
+	KIEM(!pop[1]->tanAnh.empty());
+
+	// Group spatial rift teleport for distant 102 gather when leader >= BAC_XE_KHONG
+	KetThucHoatDongTapThe(pop);
+	pop[0]->footX = 200.0f; pop[0]->footY = 1040.0f;
+	pop[1]->footX = 280.0f; pop[1]->footY = 1040.0f;
+	pop[2]->footX = 360.0f; pop[2]->footY = 1040.0f;
+	pop[0]->isCultivating = true;
+	pop[0]->canhGioi = BAC_XE_KHONG;
+	KhoiTaoHoatDongTapThe(102, pop, env, chorusTimer);
+	KIEM(pop[0]->xeKhong.dangChay && pop[0]->xeKhong.dungNoiDenCoDinh);
+	BANG(pop[0]->xeKhong.triHoan, 0.0f);
+	KIEM(pop[1]->xeKhong.triHoan > 0.15f && pop[1]->xeKhong.triHoan < 0.25f);
+	KIEM(pop[2]->xeKhong.triHoan > 0.35f && pop[2]->xeKhong.triHoan < 0.45f);
+	// Step until all portals finish
+	for (int tick = 0; tick < 360; tick++) {
+		for (auto& s : pop) s->UpdatePhysics(env, 1.0f, baby, font, cmd);
+		if (!pop[0]->xeKhong.dangChay && !pop[1]->xeKhong.dangChay && !pop[2]->xeKhong.dangChay) break;
+	}
+	KIEM(!pop[0]->xeKhong.dangChay && !pop[2]->xeKhong.dangChay);
+	KIEM(std::abs(pop[0]->footX - pop[0]->swarmTargetX) < 10.0f);
+	KIEM(std::abs(pop[2]->footX - pop[2]->swarmTargetX) < 10.0f);
+	KetThucHoatDongTapThe(pop);
+}
+
 // ─── Chạy ────────────────────────────────────────────────────
 int main(int argc, char** argv) {
 	// Cùng điều kiện với main() của app: nhiều lỗi chỉ lộ ra dưới locale này.
